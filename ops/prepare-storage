@@ -1,0 +1,76 @@
+#!/bin/bash
+# Provision only a new Lighthouse-owned ext4 image, or reuse a verified image.
+set -euo pipefail
+umask 077
+case "${1:-}" in
+    tt) mountpoint=/srv/lighthouse; gib=2; label=lh-primary ;;
+    nvidia) mountpoint=/srv/lighthouse-backups; gib=8; label=lh-backup ;;
+    *) echo 'usage: sudo prepare-storage tt|nvidia [operator]' >&2; exit 2 ;;
+esac
+test "$(id -u)" = 0
+operator=${2:-${SUDO_USER:?supply the deployment account as the second argument}}
+group=$(id -gn -- "$operator")
+base=/var/lib/lighthouse-pilot-storage
+install -d -m 0700 -o root -g root "$base"
+image=$base/$label.ext4
+bytes=$((gib * 1024 * 1024 * 1024))
+unit=$(systemd-escape --path --suffix=mount "$mountpoint")
+unitfile=/etc/systemd/system/$unit
+exec 9>"$base/provision.lock"
+flock -x 9
+test ! -L "$mountpoint"
+if mountpoint -q "$mountpoint"; then
+    device=$(findmnt -n -o SOURCE --mountpoint "$mountpoint")
+    test "$(losetup -n -O BACK-FILE "$device")" = "$image"
+elif test -d "$mountpoint"; then
+    test -z "$(ls -A "$mountpoint")"
+fi
+if ! test -e "$image"; then
+    # New regular file created exclusively in a root-only directory. Never format a device.
+    staging=$(mktemp "$base/$label.new.XXXXXXXX")
+    trap 'unlink "$staging"' EXIT
+    fallocate -l "$bytes" "$staging"
+    mkfs.ext4 -q -m 0 -L "$label" "$staging"
+    ln "$staging" "$image"
+    unlink "$staging"
+    trap - EXIT
+fi
+test -f "$image" && test ! -L "$image"
+test "$(stat -c %s "$image")" = "$bytes"
+test "$(blkid -p -s LABEL -o value "$image")" = "$label"
+test "$(blkid -p -s TYPE -o value "$image")" = ext4
+tempunit=$(mktemp "$base/mount-unit.XXXXXXXX")
+trap 'unlink "$tempunit"' EXIT
+cat > "$tempunit" <<EOF
+[Unit]
+Description=Lighthouse bounded $label storage
+Before=docker.service
+
+[Mount]
+What=$image
+Where=$mountpoint
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+
+[Install]
+WantedBy=local-fs.target
+EOF
+if test -e "$unitfile"; then
+    cmp "$tempunit" "$unitfile"
+else
+    install -m 0644 "$tempunit" "$unitfile"
+fi
+mkdir -p "$mountpoint"
+systemctl daemon-reload
+systemctl enable --now "$unit"
+device=$(findmnt -n -o SOURCE --mountpoint "$mountpoint")
+test "$(losetup -n -O BACK-FILE "$device")" = "$image"
+if test "$1" = tt; then
+    install -d -m 0700 -o 1500 -g 1500 "$mountpoint/core"
+    install -d -m 0700 "$mountpoint/intake"
+    install -d -m 0700 -o "$operator" -g "$group" "$mountpoint/rollups"
+else
+    install -d -m 0700 -o "$operator" -g "$group" "$mountpoint/recovery"
+fi
+findmnt -n -o TARGET,SOURCE,FSTYPE --mountpoint "$mountpoint"
+df -B1 --output=size,avail "$mountpoint"

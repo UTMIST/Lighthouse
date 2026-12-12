@@ -1,0 +1,7 @@
+{
+  "name": "lighthouse-influx-mcp",
+  "private": true,
+  "dependencies": {
+    "@influxdata/influxdb3-mcp-server": "2.1.0"
+  }
+}

@@ -1,0 +1,11 @@
+# Only ship sources required by the two runtime images.
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!requirements.txt
+!access.py
+!email_auth.py
+!read_proxy.py
+!context/
+!context/lighthouse.md

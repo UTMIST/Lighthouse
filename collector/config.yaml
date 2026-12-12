@@ -1,0 +1,36 @@
+receivers:
+  otlp/raw:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+  otlp/timeline:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4319
+
+# A successful OTLP response must include storage acknowledgement. The producer
+# owns retry and the intake ledger preserves first arrival across partial writes.
+exporters:
+  otlphttp/raw:
+    endpoint: http://influx-writer:8080/raw
+    encoding: json
+    compression: none
+    timeout: 7s
+    sending_queue: {enabled: false}
+    retry_on_failure: {enabled: false}
+  otlphttp/timeline:
+    endpoint: http://influx-writer:8080/timeline
+    encoding: json
+    compression: none
+    timeout: 7s
+    sending_queue: {enabled: false}
+    retry_on_failure: {enabled: false}
+
+service:
+  pipelines:
+    logs/raw:
+      receivers: [otlp/raw]
+      exporters: [otlphttp/raw]
+    logs/timeline:
+      receivers: [otlp/timeline]
+      exporters: [otlphttp/timeline]

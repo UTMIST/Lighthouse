@@ -1,0 +1,113 @@
+name: lighthouse
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  init-data:
+    image: influxdb:3.12.3-core
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - mkdir -p /var/lib/influxdb3/data/.capacity && chown 1500:1500 /var/lib/influxdb3/data
+    volumes:
+      - influx-data:/var/lib/influxdb3/data
+    logging: *logging
+
+  influxdb:
+    image: influxdb:3.12.3-core
+    command:
+      - influxdb3
+      - serve
+      - --node-id=lighthouse
+      - --object-store=file
+      - --data-dir=/var/lib/influxdb3/data
+      - --admin-token-file=/run/secrets/offline-admin
+      - --max-concurrent-queries=4
+    ports:
+      - "127.0.0.1:${LIGHTHOUSE_INFLUX_PORT:-18181}:8181"
+    volumes:
+      - influx-data:/var/lib/influxdb3/data
+    secrets: [offline-admin]
+    networks: [default, storage]
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *logging
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.141.0
+    command: ["--config=/etc/otelcol-contrib/lighthouse.yaml"]
+    volumes:
+      - ./collector/config.yaml:/etc/otelcol-contrib/lighthouse.yaml:ro
+    depends_on: [influx-writer]
+    networks: [ingest, storage]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logging
+
+  influx-writer:
+    image: python:3.13-alpine
+    init: true
+    command: ["python", "-Bu", "/app/store.py"]
+    volumes:
+      - ./intake:/app:ro
+    secrets: [collector-token]
+    networks: [storage]
+    depends_on: [influxdb]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logging
+
+  intake:
+    image: python:3.13-alpine
+    init: true
+    command: ["python", "-Bu", "/app/server.py"]
+    volumes:
+      - ./intake:/app:ro
+      - intake-state:/var/lib/lighthouse
+      # statvfs sees the real database filesystem without mounting its contents.
+      - type: volume
+        source: influx-data
+        target: /var/lib/influxdb3/data
+        read_only: true
+        volume: {subpath: .capacity}
+    secrets: [producer-registry]
+    depends_on: [collector]
+    networks: [default, ingest]
+    ports:
+      - "127.0.0.1:${LIGHTHOUSE_INTAKE_PORT:-14318}:4318"
+    environment:
+      LIGHTHOUSE_RECORDS_PER_MINUTE: "${LIGHTHOUSE_RECORDS_PER_MINUTE:-6000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  influx-data:
+  intake-state:
+
+networks:
+  ingest:
+    internal: true
+  storage:
+    internal: true
+
+secrets:
+  offline-admin:
+    file: .lighthouse/secrets/offline-admin.json
+  collector-token:
+    file: .lighthouse/secrets/collector-token
+  producer-registry:
+    file: .lighthouse/secrets/producers.json

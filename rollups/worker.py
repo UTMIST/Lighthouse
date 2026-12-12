@@ -1,0 +1,177 @@
+import fcntl
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .metric import CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIMELINE, VERSION, Cohorts, iso, summarize, timestamp
+from .store import Point, string
+
+COUNT_KEYS = ("observed", "affected", "unknown_outcome")
+
+
+def latest_revisions(rows):
+    """A complete revision's total and all of its deployments are written in one request."""
+    revisions = {}
+    for row in rows:
+        hour, rev = timestamp(row["time"]), row["revision"]
+        if hour not in revisions or rev > revisions[hour][0]:
+            revisions[hour] = (rev, [])
+        if rev == revisions[hour][0]:
+            revisions[hour][1].append(row)
+    return {hour: group for hour, (_, group) in revisions.items()}
+
+
+def total_row(group):
+    rows = [r for r in group if r["kind"] == "total"]
+    if len(rows) != 1:
+        raise RuntimeError("incomplete hourly revision")
+    return rows[0]
+
+
+@contextmanager
+def state_db(directory, stream):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / (stream + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db = sqlite3.connect(directory / (stream + ".sqlite"))
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS progress(key TEXT PRIMARY KEY, ns INTEGER NOT NULL)")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+
+class Worker:
+    def __init__(self, store, state, environment, traffic):
+        if (environment, traffic) not in {("pilot", "synthetic"), ("production", "live")}:
+            raise ValueError("supported streams are pilot/synthetic and production/live")
+        self.store = store
+        self.state = state
+        self.daily = environment == "production"
+        self.tags = {"producer": "misty", "environment": environment, "traffic": traffic}
+        self.scope = " AND ".join(k + "=" + string(v) for k, v in self.tags.items())
+        self.metric_tags = dict(self.tags, metric=VERSION, operation=OPERATION)
+        self.publications = []
+        self.checkpoint = dict(self.state.execute("SELECT key, ns FROM progress"))
+
+    def save(self, **kwargs):
+        for name, value in kwargs.items():
+            self.state.execute("INSERT INTO progress VALUES(?,?) ON CONFLICT(key) DO UPDATE SET ns=excluded.ns",
+                               (name, value))
+        self.checkpoint.update(kwargs)
+        self.state.commit()
+
+    def publish(self, hour, group, total, deployments, coverage, reason, final):
+        fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
+        canonical = json.dumps([fields, deployments], sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(canonical).hexdigest()
+        if group and total_row(group)["digest"] == digest:
+            return group
+        number = int(group[0]["revision"]) + 1 if group else 1
+        revision = f"{number:016d}"
+        tags = dict(self.metric_tags, revision=revision)
+        entries = [("total", "all", fields)]
+        entries.extend(("deployment", name, dict(fields, **counts)) for name, counts in sorted(deployments.items()))
+        rows, lines = [], []
+        for kind, deployment, values in entries:
+            dimensions = dict(tags, kind=kind, deployment=deployment)
+            data = dict(values, digest=digest)
+            rows.append(dict(data, **dimensions, time=iso(hour)))
+            lines.append(Point("workload_hours", dimensions, data, hour))
+        self.publications.extend(lines)
+        if len(self.publications) >= 1000:
+            self.flush()
+        return rows
+
+    def flush(self):
+        if self.publications:
+            self.store.write("hourly", self.publications)
+            self.publications.clear()
+
+    def tick(self, now, since=None):
+        current = now // HOUR * HOUR
+        if "first_hour" not in self.checkpoint:
+            first = (since if since is not None else current) // HOUR * HOUR
+            if first > current:
+                raise ValueError("enrollment begins in the future")
+            self.save(first_hour=first, next_hour=first, next_day=first // DAY * DAY)
+        first, next_hour = self.checkpoint["first_hour"], self.checkpoint["next_hour"]
+        if since is not None and since // HOUR * HOUR != first:
+            raise ValueError("enrollment already exists with a different first hour")
+        if current < first:
+            raise ValueError("clock precedes enrollment")
+        # Below the 30-day boundary the daily reader records missing hours directly.
+        earliest_hour = max(first, ((now - 30 * DAY) // HOUR + 1) * HOUR)
+        scan = max(first, (now - TIMELINE) // HOUR * HOUR)
+        # Establish the drain barrier before reading timelines. New observations subsequently
+        # accepted have a later arrival than every closed deadline for this tick.
+        pending_cutoff = now
+        if next_hour + HOUR + CORRECTION <= now:
+            pending_cutoff = self.store.drained_through(now)
+        started = time.monotonic_ns()
+        rows = self.store.timeline(max(scan, now - TIMELINE + 1), now + MAX_SOURCE_CLOCK_LEAD + 1, self.scope)
+        cohorts = Cohorts(rows, now)
+        scanned_at = now + (time.monotonic_ns() - started)
+        # A delayed job can resume across Core's query file limit using short disjoint ranges.
+        groups = {}
+        read_start = max(earliest_hour, min(next_hour, scan, self.checkpoint["next_day"] if self.daily else scan))
+        for start in range(read_start, current, DAY):
+            rows = self.store.read_hours(start, min(start + DAY, current), self.scope + " AND metric=" + string(VERSION))
+            groups.update(latest_revisions(rows))
+        cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
+        lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
+        next_hour = max(next_hour, earliest_hour)
+        for hour in range(max(earliest_hour, min(scan, next_hour)), current, HOUR):
+            group = groups.get(hour, [])
+            total, deployments, late = cohorts.hour(hour)
+            if late > lates.get(hour, 0):
+                self.store.write("hourly", [Point("late_arrivals", self.metric_tags, {"late_count": late}, hour)])
+            prior = total_row(group) if group else {}
+            if not prior.get("final"):
+                expired = hour <= scanned_at - TIMELINE
+                deadline = hour + HOUR + CORRECTION
+                final = expired or deadline <= pending_cutoff and deadline <= now
+                attestation = cover.get(hour, {})
+                complete = (not expired and hour not in cohorts.gaps and
+                            all(attestation.get(k) is True for k in ("producer_continuous", "pipeline_continuous", "no_drops")))
+                reason = "verified" if complete else "unknown"
+                if hour in cohorts.gaps:
+                    reason = "reported_gap"
+                if expired:
+                    # The retained slice of an expired hour would silently lower the prior counts.
+                    # Keep its last full provisional observation and force incomplete coverage.
+                    reason = "inputs_expired"
+                    if prior:
+                        total = {k: prior[k] for k in COUNT_KEYS}
+                        deployments = {r["deployment"]: {k: r[k] for k in COUNT_KEYS}
+                                       for r in group if r["kind"] == "deployment"}
+                groups[hour] = self.publish(hour, group, total, deployments, complete, reason, final)
+            if hour == next_hour and total_row(groups[hour])["final"]:
+                next_hour += HOUR
+        self.flush()
+        self.save(next_hour=next_hour)
+        if self.daily:
+            day = self.checkpoint["next_day"]
+            while day + DAY <= next_hour:
+                inputs = [total_row(groups[h]) for h in range(day, day + DAY, HOUR) if h in groups]
+                if any(not r["final"] for r in inputs):
+                    raise RuntimeError("daily finalization encountered a provisional hour")
+                summary = summarize(inputs)
+                stored = self.store.read_days(day, day + DAY)
+                # If an outage outlived hourly retention, the already committed daily row
+                # is the authoritative record. The cursor may have lagged that commit.
+                inputs_retained = max(day, first) >= earliest_hour
+                if stored and (len(stored) != 1 or
+                               inputs_retained and any(stored[0][k] != v for k, v in summary.items())):
+                    raise RuntimeError(f"immutable daily result differs for {iso(day)}")
+                if not stored:
+                    self.store.write("daily", [Point("service_days", {"producer": "misty"}, summary, day)])
+                day += DAY
+                self.save(next_day=day)
+        return {"stream": self.tags, "next_hour": iso(next_hour), "next_day": iso(self.checkpoint["next_day"]),
+                "enrolled": iso(first)}

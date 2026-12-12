@@ -1,0 +1,196 @@
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+
+from rollups import archive
+from rollups.metric import CORRECTION, DAY, HOUR, TIMELINE, Cohorts, iso, timestamp
+from rollups.store import Point
+from rollups.worker import Worker, latest_revisions, state_db, total_row
+
+
+class MemoryStore:
+    def __init__(self):
+        self.events = []
+        self.tables = {}
+        self.pending = None
+        self.barriers = []
+
+    def drained_through(self, through_ns):
+        self.barriers.append(through_ns)
+        return through_ns if self.pending is None else min(through_ns, self.pending - 1)
+
+    def timeline(self, start, end, scope):
+        synthetic = "traffic='synthetic'" in scope
+        return [r for r in self.events if (r["traffic"] == "synthetic") == synthetic
+                and start <= timestamp(r["time"]) < end]
+
+    def write(self, tier, points):
+        for p in points:
+            self.tables.setdefault(p.table, {})[p.ns, tuple(sorted(p.tags.items()))] = dict(p.tags, **p.fields,
+                                                                                              time=iso(p.ns))
+
+    def bounded(self, table, start, end):
+        return [v for (ns, _), v in sorted(self.tables.get(table, {}).items()) if start <= ns < end]
+
+    def read_hours(self, start, end, scope, table="workload_hours"):
+        return [r for r in self.bounded(table, start, end) if f"traffic='{r['traffic']}'" in scope]
+
+    def read_days(self, start, end):
+        return self.bounded("service_days", start, end)
+
+
+def event(ref, name, source, arrived=None, deployment="first", traffic="live", trace=None, id=None):
+    return dict(support_ref=ref, trace_id=trace or ref, event_id=id or str((ref, name, source)), event_name=name,
+                deployment=deployment, time=iso(source), accepted_ns=source if arrived is None else arrived,
+                traffic=traffic)
+
+
+class RollupTest(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryStore()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.day = timestamp("2026-02-28T00:00:00Z")
+        self.hour = self.day + 23 * HOUR
+        self.deadline = self.hour + HOUR + CORRECTION
+
+    def tick(self, now, stream="production", since=None):
+        with state_db(self.temp.name, stream) as state:
+            w = Worker(self.store, state, stream, "live" if stream == "production" else "synthetic")
+            return w.tick(now, self.day if since is None else since)
+
+    def latest(self, hour, traffic="live"):
+        rows = self.store.read_hours(hour, hour + HOUR, f"traffic='{traffic}'")
+        return total_row(latest_revisions(rows)[hour])
+
+    def test_cross_midnight_retries_late_first_arrival_and_archive(self):
+        start = self.hour + HOUR - 1
+        self.store.events = [
+            event("r1", "capture.started", start), event("r2", "capture.started", start),
+            event("r3", "capture.started", start, deployment="second"),
+            event("r1", "capture.drained", start + HOUR),
+            event("r2", "capture.voice_lost", start + 1, self.deadline),
+            event("r3", "capture.drained", start + 2),
+            event("r1", "capture.voice_lost", start + DAY, self.deadline + 1),
+            event("fixture", "capture.started", start, traffic="synthetic"),
+        ]
+        self.store.events.extend(copy.deepcopy(self.store.events))
+        self.tick(self.deadline - 1)
+        provisional = self.latest(self.hour)
+        self.assertEqual((3, 0, 1, False), tuple(provisional[k] for k in ("observed", "affected", "unknown_outcome", "final")))
+        self.tick(self.deadline + HOUR)
+        final = self.latest(self.hour)
+        self.assertEqual((3, 1, 0, True), tuple(final[k] for k in ("observed", "affected", "unknown_outcome", "final")))
+        self.assertGreater(final["revision"], provisional["revision"])
+        self.assertEqual(1, self.store.read_hours(self.hour, self.hour + HOUR, "traffic='live'", "late_arrivals")[0]["late_count"])
+        days = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual([(3, 1, True)], [(r["observed"], r["affected"], r["partial"]) for r in days])
+        before = copy.deepcopy(self.store.tables)
+        self.tick(self.deadline + HOUR)
+        self.assertEqual(before, self.store.tables)
+        self.tick(self.deadline + HOUR, "pilot")
+        self.assertEqual(1, self.latest(self.hour, "synthetic")["observed"])
+        self.assertEqual(days, self.store.read_days(self.day, self.day + DAY))
+        out = Path(self.temp.name) / "offsite"
+        summary = archive.create(self.store, out, "2026-02", self.day, self.deadline)
+        self.assertEqual((1, 3, 1), (summary["row_count"], summary["observed"], summary["affected"]))
+        self.assertEqual(summary, archive.create(self.store, out, "2026-02", self.day, self.deadline))
+        self.assertEqual(summary, archive.verify(out / "2026-02"))
+        with (out / "2026-02/daily.csv").open("a") as f:
+            f.write("corrupt")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            archive.verify(out / "2026-02")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            archive.create(self.store, out, "2026-02", self.day, self.deadline)
+
+    def test_first_arrival_on_cutoff_with_fast_producer_clock(self):
+        self.store.events = [event("r", "capture.started", self.hour),
+                             event("r", "capture.voice_lost", self.deadline + 10, self.deadline)]
+        self.tick(self.deadline)
+        self.assertEqual((1, True), (self.latest(self.hour)["affected"], self.latest(self.hour)["final"]))
+
+    def test_pending_barrier_and_missed_recovery_preserve_partial(self):
+        self.store.events = [event("r", "capture.started", self.hour + 20)]
+        self.tick(self.deadline - 1)
+        self.store.pending = self.deadline
+        self.tick(self.deadline + HOUR)
+        self.assertFalse(self.latest(self.hour)["final"])
+        self.assertTrue(self.latest(self.hour - HOUR)["final"])
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+        self.assertIn(self.deadline + HOUR, self.store.barriers)
+        self.store.events.clear()
+        self.tick(self.hour + TIMELINE + 1)
+        final = self.latest(self.hour)
+        self.assertTrue(final["final"])
+        self.assertEqual((1, 0, 1, False, "inputs_expired"), tuple(final[k] for k in
+                         ("observed", "affected", "unknown_outcome", "coverage_complete", "coverage_reason")))
+        self.assertTrue(self.store.read_days(self.day, self.day + DAY)[0]["partial"])
+
+    def test_coverage_requires_independent_proof_and_reported_gaps_override(self):
+        tags = {"producer": "misty", "environment": "production", "traffic": "live"}
+        proof = {"producer_continuous": True, "pipeline_continuous": True, "no_drops": True}
+        for i in range(24):
+            self.store.write("hourly", [Point("coverage_hours", tags, proof, self.day + i * HOUR)])
+        self.store.events = [event(None, "telemetry.dropped", self.hour)]
+        # Capture earliest hours while their input is retained.
+        for i in range(24):
+            self.tick(self.day + (i + 1) * HOUR + CORRECTION)
+        daily = self.store.read_days(self.day, self.day + DAY)[0]
+        self.assertEqual((23, 24, True), (daily["complete_hours"], daily["expected_hours"], daily["partial"]))
+        self.assertEqual("reported_gap", self.latest(self.hour)["coverage_reason"])
+
+    def test_missing_hours_and_expired_counts_remain_explicit(self):
+        self.tick(self.day + DAY + 31 * DAY)
+        daily = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual(1, len(daily))
+        self.assertEqual((0, 0, 24, True), tuple(daily[0][k] for k in ("observed", "complete_hours", "expected_hours", "partial")))
+        self.assertEqual([], self.store.read_hours(self.day, self.day + DAY, "traffic='live'"))
+
+    def test_partial_hour_can_still_have_surviving_observations(self):
+        self.store.events = [event("r", "capture.started", self.hour + HOUR - 1)]
+        self.tick(self.hour + TIMELINE + HOUR // 2, since=self.hour)
+        row = self.latest(self.hour)
+        self.assertEqual((1, False, "inputs_expired"), (row["observed"], row["coverage_complete"], row["coverage_reason"]))
+
+    def test_trace_join_duplicate_starts_and_unrelated_ends(self):
+        rows = [
+            event("r", "capture.started", self.hour + HOUR + 1, deployment="later", trace="t"),
+            event("r", "capture.started", self.hour, trace="t"),
+            event(None, "capture.voice_lost", self.hour + HOUR, trace="t"),
+            event("r2", "capture.started", self.hour, trace="ambiguous"),
+            event("r3", "capture.started", self.hour, trace="ambiguous"),
+            event(None, "capture.drained", self.hour + 1, trace="ambiguous"),
+            event("r3", "link.posted", self.hour + 1),
+        ]
+        cohorts = Cohorts(reversed(rows), self.deadline)
+        counts, groups, late = cohorts.hour(self.hour)
+        self.assertEqual({"observed": 3, "affected": 1, "unknown_outcome": 2}, counts)
+        self.assertEqual({"first": counts}, groups)
+        self.assertEqual(0, late)
+        self.assertEqual(0, cohorts.hour(self.hour + HOUR)[0]["observed"])
+
+    def test_resume_after_daily_commit_and_hourly_expiry(self):
+        self.store.events = [event("r", "capture.started", self.hour)]
+        self.tick(self.deadline)
+        expected = self.store.read_days(self.day, self.day + DAY)
+        self.store.tables.pop("workload_hours")
+        with state_db(self.temp.name, "production") as db:
+            db.execute("UPDATE progress SET ns=? WHERE key='next_day'", (self.day,))
+        self.tick(self.day + 40 * DAY)
+        self.assertEqual(expected, self.store.read_days(self.day, self.day + DAY))
+
+    def test_late_start_cannot_displace_a_counted_cohort(self):
+        rows = [event("r", "capture.started", self.hour, self.deadline + 1),
+                event("r", "capture.started", self.hour + HOUR, self.deadline)]
+        cohorts = Cohorts(rows, self.deadline + HOUR)
+        self.assertEqual((0, 1), (cohorts.hour(self.hour)[0]["observed"], cohorts.hour(self.hour)[2]))
+        self.assertEqual(1, cohorts.hour(self.hour + HOUR)[0]["observed"])
+
+    def test_archive_refuses_missing_day(self):
+        with self.assertRaisesRegex(ValueError, "missing"):
+            archive.create(self.store, self.temp.name, "2026-02", self.day - DAY, self.deadline)
+
+
+if __name__ == "__main__":
+    unittest.main()

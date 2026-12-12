@@ -1,0 +1,11 @@
+misty.voice_loss.v1
+Service: misty. Operation: recording. UTC start cohorts.
+Observed: number of distinct recording support references with capture.started.
+Affected: observed recordings with an explicit capture.voice_lost observation.
+Unknown outcome: observed recordings with neither capture.voice_lost nor capture.drained.
+A disconnected stop, successful save, or posted link alone does not establish voice loss or a clean capture.
+The earliest start supplies the hour and initial deployment. Distinct retries never add workload.
+Include evidence first accepted through six days after the end of the start hour, inclusive.
+Coverage: complete_hours counts independently verified, gap-free start hours; expected_hours is 24.
+Partial days report observed counts only. Divide sum(affected) by sum(observed); zero denominator is undefined.
+Permanent summaries include production/live only.

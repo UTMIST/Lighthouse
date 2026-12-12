@@ -1,0 +1,41 @@
+x-rollup: &rollup
+  image: python:3.13-alpine
+  user: "${LIGHTHOUSE_ROLLUP_UID:-0}:${LIGHTHOUSE_ROLLUP_GID:-0}"
+  working_dir: /app
+  command: [python, -m, rollups, serve]
+  init: true
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "3"
+  environment: &rollup-env
+    PYTHONDONTWRITEBYTECODE: "1"
+    INFLUX_TOKEN_FILE: /run/secrets/influx-token
+    ROLLUP_SINCE_UTC: ${ROLLUP_SINCE_UTC:-}
+  volumes:
+    - ./rollups:/app/rollups:ro
+    - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/state
+    - ./.lighthouse/secrets/influx-token:/run/secrets/influx-token:ro
+  depends_on:
+    - influxdb
+    - intake
+services:
+  rollup-pilot:
+    <<: *rollup
+  rollup-production:
+    <<: *rollup
+    profiles: [production]
+    environment:
+      <<: *rollup-env
+      ROLLUP_STREAM: production
+      ROLLUP_ARCHIVE_DIR: ${ROLLUP_ARCHIVE_OUTPUT:-}
+    volumes:
+      - ./rollups:/app/rollups:ro
+      - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/state
+      - ./.lighthouse/secrets/influx-token:/run/secrets/influx-token:ro
+      - ${LIGHTHOUSE_ARCHIVE_DIR:-./.lighthouse/archives}:/archive

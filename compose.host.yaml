@@ -1,0 +1,14 @@
+# Linux shared pilot. Both subdirectories must exist on the budgeted filesystem.
+volumes:
+  influx-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${LIGHTHOUSE_STATE_ROOT:?set the absolute path of the Lighthouse filesystem}/core
+  intake-state:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${LIGHTHOUSE_STATE_ROOT:?set the absolute path of the Lighthouse filesystem}/intake

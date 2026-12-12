@@ -1,0 +1,6 @@
+fastmcp==2.14.7
+mcp==1.30.0
+cachetools==8.0.5
+httpx==0.29.0
+starlette==1.10.0
+uvicorn==0.56.0

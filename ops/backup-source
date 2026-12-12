@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+# Host-scoped storage settings, provisioned by the Lighthouse operator.
+if [ -f .lighthouse/host.env ]; then
+    set -a
+    . ./.lighthouse/host.env
+    set +a
+fi
+exec python3 ops/backup.py source

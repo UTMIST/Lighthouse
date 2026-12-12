@@ -1,0 +1,65 @@
+# Misty statistics
+
+Start the local pilot with `python3 scripts/bootstrap.py`, then run:
+
+```sh
+docker compose -f compose.yaml -f compose.rollups.yaml up -d rollup-pilot
+docker compose -f compose.yaml -f compose.rollups.yaml logs rollup-pilot
+```
+
+The worker reads the existing Core SQL API and writes batches to its line protocol API. Every 15 minutes it recomputes completed UTC start hours that are still open to corrections. The default enrollment starts in the UTC hour when the worker first runs. To include an earlier fixture, set `ROLLUP_SINCE_UTC` on the **first** invocation. For example:
+
+```sh
+docker compose -f compose.yaml -f compose.rollups.yaml run --rm -e ROLLUP_SINCE_UTC=2026-12-11T10:00:00Z rollup-pilot python -m rollups tick
+```
+
+This enrolls `misty/pilot/synthetic`. Only the production profile enrolls `misty/production/live` and emits daily rows. Start `rollup-production` after enabling a real Misty producer with those credentials. The first production day expects all 24 hours, so enrollment partway through the day yields partial coverage. Other services need their own versioned workload and affected-workload definitions.
+
+## How the counts work
+
+The frozen definition is in [misty.voice_loss.v1.txt](definitions/misty.voice_loss.v1.txt). A recording counts once per distinct support reference, belongs to its earliest capture start, and uses that start's deployment. A later observation with only a trace ID may be joined when that trace maps to exactly one recording. A successful drain resolves the capture outcome. A positive voice-loss observation takes precedence. The worker can report an observed recording even if saving or posting the link was never observed.
+
+Hourly totals and deployment rows reside in `lighthouse_hourly.workload_hours`. One revision contains all breakdowns for that hour. The writer checks the full revision digest and submits changed revisions with partial writes disabled. A host-local per-stream lock serializes retries. A changed deployment can disappear from a later revision. Select the latest revision **across the full stream and hour** before reading deployments:
+
+```sql
+WITH latest AS (
+  SELECT time, MAX(revision) AS revision
+  FROM workload_hours
+  WHERE producer='misty' AND environment='pilot' AND traffic='synthetic'
+    AND metric='misty.voice_loss.v1'
+    AND time >= '2026-12-11T00:00:00Z' AND time < '2026-12-12T00:00:00Z'
+  GROUP BY time
+)
+SELECT h.time, h.deployment, h.observed, h.affected, h.unknown_outcome,
+       h.coverage_complete, h.coverage_reason, h.final
+FROM workload_hours AS h JOIN latest AS l ON h.time=l.time AND h.revision=l.revision
+WHERE h.producer='misty' AND h.environment='pilot' AND h.traffic='synthetic'
+  AND h.metric='misty.voice_loss.v1' AND h.kind='deployment'
+ORDER BY h.time, h.deployment
+```
+
+Use `kind='total'` to read the hourly totals. In `lighthouse_daily.service_days`, one immutable row per service and UTC day contains `observed`, `affected`, `unknown_outcome`, `complete_hours`, `expected_hours`, `partial`, and `metric_version`. Divide summed affected by summed observed over the same service, metric version, and dates. A zero denominator yields an undefined rate.
+
+The inclusive acceptance cutoff is six days after the end of the UTC start hour. A retry keeps its first acceptance timestamp. Before finalizing, the worker checks intake's durable timeline outbox through the cutoff and reads Core after that barrier. It holds the hour open for outstanding deliveries. If the seven-day timeline expires, the worker marks the result partial and retains the last provisional counts it can substantiate. A long outage can outlast hourly retention. Such days use surviving final hours and explicitly record missing coverage. Known linked starts and outcomes first received after the deadline are counted in `lighthouse_hourly.late_arrivals` while the recording can still be identified. They leave the finalized counts intact.
+
+An operator can certify an hour in `lighthouse_hourly.coverage_hours` after auditing continuous independent producer and pipeline telemetry and drop counts. Use UTC hour start as `time`, tags `producer`, `environment`, `traffic`, and Boolean fields `producer_continuous`, `pipeline_continuous`, `no_drops`. The worker requires all three and overrides positive attestations when it observes reported drops, export failures or a start without a recording reference. Sparse heartbeat signals and empty hours produce unknown coverage by default. The pilot has no automatic source of positive attestations.
+
+## Monthly archive
+
+A closed month exports once the permanent database contains every enrolled UTC day, including partial days. The first month starts on the first enrolled day, recorded in its manifest. A month directory contains `daily.csv`, one definition text file per metric version, and a SHA-256 manifest with the month and expected row count. Re-exporting compares against the existing archive. Verification checks the calendar, distinct day keys, coverage flags, counts, definitions and checksums and reproduces the summed numerator, denominator and coverage.
+
+```sh
+docker compose -f compose.yaml -f compose.rollups.yaml run --rm rollup-production python -m rollups archive 2026-12 /archive
+python3 -m rollups verify .lighthouse/archives/2026-12
+```
+
+For automatic monthly export, mount the club-owned destination outside TT and NVIDIA on the host. Set `LIGHTHOUSE_ARCHIVE_DIR` to that mount and `ROLLUP_ARCHIVE_OUTPUT=/archive` before starting the production service. Run the verifier against an independent read of the off-site directory. The default local bind `.lighthouse/archives` is for rehearsals. Use `LIGHTHOUSE_ROLLUP_STATE` to place the per-stream SQLite cursors on TT’s dedicated filesystem. Back up those cursors (local default `.lighthouse/rollups`), the tier databases and the frozen definition files in the same recovery point. Preserve all month directories indefinitely.
+
+## Tests
+
+```sh
+python3 -m unittest rollups.test_rollups
+python3 -m rollups.retention_check
+```
+
+The second command requires local Docker and starts its own ephemeral Core 3.12.3 container with a temporary token and loopback-only port. It uses capture observations from the retry, interrupted and delayed fixtures, moves their starts just before UTC midnight, and drives the correction clock on an isolated production-shaped stream. It checks actual Core query-time expiry for raw and timeline tiers, verifies the 1/3 hourly and daily counts, and removes the disposable container. It also exports a full historical month after hourly expiry and reproduces its counts in a separate verifier process. It normally takes around two minutes.

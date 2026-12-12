@@ -1,0 +1,13 @@
+services:
+  backup-stream:
+    profiles: [maintenance]
+    image: python:3.13-alpine
+    command: [python, -B, /app/backup.py, stream]
+    network_mode: none
+    read_only: true
+    volumes:
+      - ./ops/backup.py:/app/backup.py:ro
+      - influx-data:/snapshot/core:ro
+      - intake-state:/snapshot/intake:ro
+      - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/snapshot/rollups:ro
+      - ./rollups/definitions:/snapshot/definitions:ro

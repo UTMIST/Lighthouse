@@ -1,0 +1,73 @@
+x-agent-logging: &agent-logging
+  driver: local
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  mcp-read-proxy:
+    profiles: [agent, gateway]
+    restart: unless-stopped
+    init: true
+    logging: *agent-logging
+    build:
+      context: ./gateway
+      target: http
+    command: [python, read_proxy.py]
+    depends_on: [influxdb]
+    networks:
+      default: {}
+      mcp_read:
+        aliases: [mcp-read-private]
+    secrets: [mcp_core_token]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  mcp-stdio:
+    profiles: [agent]
+    build:
+      context: ./gateway
+      target: upstream
+    depends_on: [mcp-read-proxy]
+    networks: [mcp_read]
+    stdin_open: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  mcp-gateway:
+    profiles: [gateway]
+    restart: unless-stopped
+    init: true
+    logging: *agent-logging
+    build:
+      context: ./gateway
+      target: http
+    depends_on: [mcp-read-proxy]
+    ports: ["127.0.0.1:18080:8080"]
+    networks: [mcp_read, mcp_egress]
+    secrets: [misty_gateway_key]
+    volumes:
+      - type: bind
+        source: ${MCP_ACCESS_DIR:-./.lighthouse/access}
+        target: /run/lighthouse-access
+        read_only: true
+        bind: {create_host_path: false}
+    environment:
+      MCP_PUBLIC_ORIGIN: ${MCP_PUBLIC_ORIGIN:-}
+      MCP_CLIENT_REDIRECT_URIS: ${MCP_CLIENT_REDIRECT_URIS:-}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  mcp_read: {internal: true}
+  mcp_egress: {}
+
+secrets:
+  mcp_core_token:
+    file: ./.lighthouse/secrets/mcp-token
+  misty_gateway_key:
+    file: ./.lighthouse/secrets/misty-gateway-key
