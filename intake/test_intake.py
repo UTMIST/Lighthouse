@@ -77,6 +77,25 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(self.ledger.pending("timeline"), [])
         self.assertEqual(json.loads(self.ledger.pending("raw")[0][2])["accepted_ns"], self.now - NS)
 
+    def test_misty_staging_requires_explicit_synthetic_traffic_for_whole_batch(self):
+        staging = {"producer": "misty", "environment": "staging"}
+        attrs = {"event_name": "capture.started", "operation": "recording", "component": "discord-bot",
+                 "producer": "other", "environment": "production"}
+        valid = (self.now, dict(attrs, traffic="synthetic", event_id="a"))
+        for fields in ({}, {"traffic": "live"}, {"traffic": "member"}, {"traffic": "Synthetic"}):
+            with self.subTest(fields=fields):
+                batch = envelope([valid, (self.now, dict(attrs, event_id="b", **fields))])
+                with self.assertRaises(BadInput):
+                    self.ledger.reserve(records(batch, staging, self.now))
+                self.assertFalse(self.ledger.pending("timeline"))
+                self.assertFalse(self.ledger.pending("raw"))
+        self.ledger.reserve(records(envelope([valid]), staging, self.now))
+        production = {"producer": "misty", "environment": "production"}
+        self.ledger.reserve([self.row("a", identity=production)])
+        rows = [json.loads(data) for _, _, data in self.ledger.pending("timeline")]
+        self.assertCountEqual([(r["producer"], r["environment"], r["traffic"]) for r in rows],
+                              [("misty", "staging", "synthetic"), ("misty", "production", "live")])
+
     def test_batch_conflict_rolls_back_other_new_records(self):
         self.ledger.reserve([self.row("a")])
         with self.assertRaises(BadInput) as conflict:

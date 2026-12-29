@@ -177,7 +177,8 @@ def snapshot():
     state.mkdir(mode=0o700, exist_ok=True)
     with exclusive(state / ".backup.lock"):
         names = subprocess.check_output([*compose, "ps", "--services", "--status", "running"], text=True).split()
-        running = [s for s in ("rollup-production", "rollup-pilot", "intake", "collector", "influx-writer", "influxdb") if s in names]
+        order = ("rollup-production", "rollup-staging", "rollup-pilot", "intake", "collector", "influx-writer", "influxdb")
+        running = [s for s in order if s in names]
         if "influxdb" not in running:
             raise RuntimeError("expected a running Lighthouse Core")
         stopped = []

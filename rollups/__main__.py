@@ -8,7 +8,7 @@ from pathlib import Path
 from . import archive
 from .metric import iso, timestamp
 from .store import Influx
-from .worker import Worker, state_db
+from .worker import STREAM_TRAFFIC, Worker, state_db
 
 
 def emit(value):
@@ -30,11 +30,11 @@ def main():
     if args.command == "verify":
         emit(archive.verify(args.directory))
         return
+    environment = os.getenv("ROLLUP_STREAM", "pilot")
+    if environment not in STREAM_TRAFFIC:
+        raise ValueError("ROLLUP_STREAM must be one of " + ", ".join(STREAM_TRAFFIC))
+    traffic = STREAM_TRAFFIC[environment]
     store = Influx()
-    production = os.getenv("ROLLUP_STREAM", "pilot")
-    if production not in {"pilot", "production"}:
-        raise ValueError("ROLLUP_STREAM must be pilot or production")
-    traffic = "live" if production == "production" else "synthetic"
     since = os.getenv("ROLLUP_SINCE_UTC")
     since = timestamp(since) if since else None
     directory = os.getenv("ROLLUP_STATE_DIR", "/state")
@@ -45,8 +45,8 @@ def main():
         raise ValueError("fixed clocks require disposable databases under a separate prefix")
     while True:
         try:
-            with state_db(directory, store.prefix + "-" + production) as db:
-                worker = Worker(store, db, production, traffic)
+            with state_db(directory, store.prefix + "-" + environment) as db:
+                worker = Worker(store, db, environment, traffic)
                 now = time.time_ns() if getattr(args, "as_of", None) is None else args.as_of
                 if args.command == "archive":
                     if not worker.daily or "first_hour" not in worker.checkpoint:

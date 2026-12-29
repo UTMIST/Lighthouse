@@ -1,15 +1,24 @@
 import copy
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rollups import archive
+from rollups.__main__ import main
 from rollups.metric import CORRECTION, DAY, HOUR, TIMELINE, Cohorts, iso, timestamp
 from rollups.store import Point
 from rollups.worker import Worker, latest_revisions, state_db, total_row
 
 
+def in_scope(row, scope):
+    return all(f"{key}='{row[key]}'" in scope for key in ("producer", "environment", "traffic"))
+
+
 class MemoryStore:
+    prefix = "disposable"
+
     def __init__(self):
         self.events = []
         self.tables = {}
@@ -21,8 +30,7 @@ class MemoryStore:
         return through_ns if self.pending is None else min(through_ns, self.pending - 1)
 
     def timeline(self, start, end, scope):
-        synthetic = "traffic='synthetic'" in scope
-        return [r for r in self.events if (r["traffic"] == "synthetic") == synthetic
+        return [r for r in self.events if in_scope(r, scope)
                 and start <= timestamp(r["time"]) < end]
 
     def write(self, tier, points):
@@ -34,16 +42,18 @@ class MemoryStore:
         return [v for (ns, _), v in sorted(self.tables.get(table, {}).items()) if start <= ns < end]
 
     def read_hours(self, start, end, scope, table="workload_hours"):
-        return [r for r in self.bounded(table, start, end) if f"traffic='{r['traffic']}'" in scope]
+        return [r for r in self.bounded(table, start, end) if in_scope(r, scope)]
 
     def read_days(self, start, end):
         return self.bounded("service_days", start, end)
 
 
-def event(ref, name, source, arrived=None, deployment="first", traffic="live", trace=None, id=None):
+def event(ref, name, source, arrived=None, deployment="first", traffic="live", trace=None, id=None,
+          producer="misty", environment=None):
+    environment = environment or ("pilot" if traffic == "synthetic" else "production")
     return dict(support_ref=ref, trace_id=trace or ref, event_id=id or str((ref, name, source)), event_name=name,
                 deployment=deployment, time=iso(source), accepted_ns=source if arrived is None else arrived,
-                traffic=traffic)
+                producer=producer, environment=environment, traffic=traffic)
 
 
 class RollupTest(unittest.TestCase):
@@ -60,9 +70,70 @@ class RollupTest(unittest.TestCase):
             w = Worker(self.store, state, stream, "live" if stream == "production" else "synthetic")
             return w.tick(now, self.day if since is None else since)
 
-    def latest(self, hour, traffic="live"):
-        rows = self.store.read_hours(hour, hour + HOUR, f"traffic='{traffic}'")
+    def latest(self, hour, stream="production"):
+        traffic = "live" if stream == "production" else "synthetic"
+        scope = f"producer='misty' AND environment='{stream}' AND traffic='{traffic}'"
+        rows = self.store.read_hours(hour, hour + HOUR, scope)
         return total_row(latest_revisions(rows)[hour])
+
+    def test_only_explicit_stream_pairs_are_enrolled(self):
+        with state_db(self.temp.name, "invalid") as state:
+            for environment, traffic in (("staging", "live"), ("production", "synthetic"),
+                                         ("pilot", "live"), ("dev", "synthetic")):
+                with self.subTest(environment=environment, traffic=traffic), self.assertRaises(ValueError):
+                    Worker(self.store, state, environment, traffic)
+            self.assertEqual(list(state.execute("SELECT key FROM progress")), [])
+
+    def test_staging_is_an_independent_synthetic_hourly_stream(self):
+        events = [event("same", "capture.started", self.hour, environment="staging", traffic="synthetic"),
+                  event("same", "capture.drained", self.hour + 1, environment="staging", traffic="synthetic")]
+        for producer, environment, traffic in (("misty", "pilot", "synthetic"), ("misty", "staging", "live"),
+                                                ("misty", "production", "live"), ("other", "staging", "synthetic")):
+            scope = dict(producer=producer, environment=environment, traffic=traffic)
+            events += [event("same", "capture.voice_lost", self.hour + 2, **scope),
+                       event("unrelated", "capture.started", self.hour, **scope)]
+        self.store.events = events
+        proof = {"producer_continuous": True, "pipeline_continuous": True, "no_drops": True}
+        tags = {"producer": "misty", "environment": "pilot", "traffic": "synthetic"}
+        self.store.write("hourly", [Point("coverage_hours", tags, proof, self.hour)])
+        self.tick(self.deadline, "production")
+        self.tick(self.deadline, "pilot")
+        prior = copy.deepcopy(self.store.tables)
+        with patch.object(self.store, "read_days", side_effect=AssertionError("unexpected daily read")):
+            self.tick(self.deadline, "staging")
+            self.tick(self.deadline, "staging")
+        row = self.latest(self.hour, "staging")
+        self.assertTrue(self.latest(self.hour, "pilot")["coverage_complete"])
+        self.assertFalse(row["coverage_complete"])
+        self.assertEqual((1, 0, 0, True), tuple(row[k] for k in ("observed", "affected", "unknown_outcome", "final")))
+        self.assertEqual(self.store.tables["service_days"], prior["service_days"])
+        other = {k: v for k, v in self.store.tables["workload_hours"].items() if v["environment"] != "staging"}
+        self.assertEqual(other, prior["workload_hours"])
+
+    def test_staging_cli_reopens_its_own_cursor_and_refuses_archive(self):
+        def run(stream, since, *args):
+            env = {"ROLLUP_STREAM": stream, "ROLLUP_STATE_DIR": self.temp.name,
+                   "ROLLUP_SINCE_UTC": iso(since) if since is not None else ""}
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["rollups", *args]), \
+                 patch("rollups.__main__.Influx", return_value=self.store), patch("rollups.__main__.emit") as emit:
+                main()
+                return emit.call_args.args[0]
+
+        tick = ("tick", "--as-of", iso(self.deadline))
+        with self.assertRaisesRegex(ValueError, "ROLLUP_STREAM"):
+            run("staging/live", None, *tick)
+        run("production", self.day, *tick)
+        run("pilot", self.day + HOUR, *tick)
+        first = run("staging", self.hour, *tick)
+        self.assertEqual(first["stream"], {"producer": "misty", "environment": "staging", "traffic": "synthetic"})
+        self.assertEqual(first["enrolled"], iso(self.hour))
+        self.assertEqual(run("staging", None, *tick), first)
+        self.assertEqual(run("pilot", None, *tick)["enrolled"], iso(self.day + HOUR))
+        self.assertEqual(run("production", None, *tick)["enrolled"], iso(self.day))
+        with self.assertRaisesRegex(ValueError, "different first hour"):
+            run("staging", self.day, *tick)
+        with self.assertRaisesRegex(ValueError, "production"):
+            run("staging", None, "archive", "2026-02", self.temp.name)
 
     def test_cross_midnight_retries_late_first_arrival_and_archive(self):
         start = self.hour + HOUR - 1
@@ -83,14 +154,16 @@ class RollupTest(unittest.TestCase):
         final = self.latest(self.hour)
         self.assertEqual((3, 1, 0, True), tuple(final[k] for k in ("observed", "affected", "unknown_outcome", "final")))
         self.assertGreater(final["revision"], provisional["revision"])
-        self.assertEqual(1, self.store.read_hours(self.hour, self.hour + HOUR, "traffic='live'", "late_arrivals")[0]["late_count"])
+        scope = "producer='misty' AND environment='production' AND traffic='live'"
+        late = self.store.read_hours(self.hour, self.hour + HOUR, scope, "late_arrivals")
+        self.assertEqual(1, late[0]["late_count"])
         days = self.store.read_days(self.day, self.day + DAY)
         self.assertEqual([(3, 1, True)], [(r["observed"], r["affected"], r["partial"]) for r in days])
         before = copy.deepcopy(self.store.tables)
         self.tick(self.deadline + HOUR)
         self.assertEqual(before, self.store.tables)
         self.tick(self.deadline + HOUR, "pilot")
-        self.assertEqual(1, self.latest(self.hour, "synthetic")["observed"])
+        self.assertEqual(1, self.latest(self.hour, "pilot")["observed"])
         self.assertEqual(days, self.store.read_days(self.day, self.day + DAY))
         out = Path(self.temp.name) / "offsite"
         summary = archive.create(self.store, out, "2026-02", self.day, self.deadline)
@@ -145,7 +218,8 @@ class RollupTest(unittest.TestCase):
         daily = self.store.read_days(self.day, self.day + DAY)
         self.assertEqual(1, len(daily))
         self.assertEqual((0, 0, 24, True), tuple(daily[0][k] for k in ("observed", "complete_hours", "expected_hours", "partial")))
-        self.assertEqual([], self.store.read_hours(self.day, self.day + DAY, "traffic='live'"))
+        scope = "producer='misty' AND environment='production' AND traffic='live'"
+        self.assertEqual([], self.store.read_hours(self.day, self.day + DAY, scope))
 
     def test_partial_hour_can_still_have_surviving_observations(self):
         self.store.events = [event("r", "capture.started", self.hour + HOUR - 1)]

@@ -13,22 +13,22 @@ Use the richest available tier for each disjoint interval. Source time is `time`
 
 ## Find a recording
 
-Pass actual UTC bounds and the dated support reference from the fixture replay in query_sql's params object. Use environment=pilot and traffic=synthetic for the local replay.
+Pass actual UTC bounds and the dated support reference from the fixture replay in query_sql's params object. Set `env=pilot` and `traffic=synthetic` for the local replay, or `env=staging` and `traffic=synthetic` for staging. Use `env=production` and `traffic=live` for production investigations. Keep all three scope fields fixed across queries.
 
 ```sql
 SELECT time, producer, event_id, trace_id, deployment
 FROM logs
-WHERE producer = 'misty' AND environment = $env AND support_ref = $ref
+WHERE producer = 'misty' AND environment = $env AND traffic = $traffic AND support_ref = $ref
   AND time >= CAST($start AS TIMESTAMP) AND time < CAST($end AS TIMESTAMP)
 ORDER BY time, producer, event_id LIMIT 100
 ```
 
-Use the returned trace and a narrower interval to reconstruct the sequence. Preserve the UTC interval, producer, environment, event ID and deployment when reporting specific events.
+Use the returned trace and a narrower interval to reconstruct the sequence. Preserve the UTC interval, producer, environment, traffic, event ID and deployment when reporting specific events.
 
 ```sql
 SELECT time, producer, environment, event_id, component, event_name, deployment
 FROM logs
-WHERE producer = 'misty' AND environment = $env AND trace_id = $trace
+WHERE producer = 'misty' AND environment = $env AND traffic = $traffic AND trace_id = $trace
   AND time >= CAST($start AS TIMESTAMP) AND time < CAST($end AS TIMESTAMP)
 ORDER BY time, producer, event_id LIMIT 200
 ```
@@ -52,7 +52,7 @@ WHERE revision = (SELECT MAX(revision) FROM cohort) AND kind = 'deployment'
 ORDER BY deployment
 ```
 
-For long trends, query one permanent service row per UTC day.
+For long production trends, query one permanent service row per UTC day. Use hourly rows for synthetic investigations.
 
 ```sql
 SELECT time, producer, observed, affected, unknown_outcome, complete_hours, expected_hours, partial, metric_version
@@ -61,7 +61,7 @@ WHERE producer = 'misty' AND time >= CAST($start AS TIMESTAMP) AND time < CAST($
 ORDER BY time
 ```
 
-Sum affected and observed across a common interval before dividing. Report unknown outcomes and coverage alongside the numerator and denominator. A zero denominator gives an undefined rate. A missing daily row means unknown coverage. Synthetic pilot traffic stays out of the permanent service series.
+Sum affected and observed across a common interval before dividing. Report unknown outcomes and coverage alongside the numerator and denominator. A zero denominator gives an undefined rate. A missing daily row means unknown coverage. Synthetic pilot and staging traffic stay out of the permanent service series.
 
 ## Establish coverage
 

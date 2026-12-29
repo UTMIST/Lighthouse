@@ -27,6 +27,12 @@ x-rollup: &rollup
 services:
   rollup-pilot:
     <<: *rollup
+  rollup-staging:
+    <<: *rollup
+    profiles: [staging]
+    environment:
+      <<: *rollup-env
+      ROLLUP_STREAM: staging
   rollup-production:
     <<: *rollup
     profiles: [production]

@@ -113,6 +113,8 @@ def project(log, identity, now):
             fields[key] = val
     if not {"event_id", "component", "operation", "event_name"} <= fields.keys():
         raise BadInput("missing event_id, component, operation, or event_name")
+    if (identity["producer"], identity["environment"]) == ("misty", "staging") and fields.get("traffic") != "synthetic":
+        raise BadInput("Misty staging requires explicit synthetic traffic", 422)
     if fields.get("traffic", "live") not in {"live", "synthetic"}:
         raise BadInput("invalid traffic")
     fields.setdefault("traffic", "live")

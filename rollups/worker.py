@@ -10,6 +10,7 @@ from .metric import CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIM
 from .store import Point, string
 
 COUNT_KEYS = ("observed", "affected", "unknown_outcome")
+STREAM_TRAFFIC = {"pilot": "synthetic", "staging": "synthetic", "production": "live"}
 
 
 def latest_revisions(rows):
@@ -48,8 +49,8 @@ def state_db(directory, stream):
 
 class Worker:
     def __init__(self, store, state, environment, traffic):
-        if (environment, traffic) not in {("pilot", "synthetic"), ("production", "live")}:
-            raise ValueError("supported streams are pilot/synthetic and production/live")
+        if environment not in STREAM_TRAFFIC or traffic != STREAM_TRAFFIC[environment]:
+            raise ValueError("unsupported Misty environment and traffic combination")
         self.store = store
         self.state = state
         self.daily = environment == "production"

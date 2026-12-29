@@ -2,11 +2,32 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from ops.backup import PARTS, receive, restore, stream
+from ops.backup import PARTS, receive, restore, snapshot, stream
 
 
 class RotationTest(unittest.TestCase):
+    def test_snapshot_stops_and_restores_staging_when_backup_fails(self):
+        running = "rollup-staging\nintake\ninfluxdb\n"
+        with tempfile.TemporaryDirectory() as tmp, patch("ops.backup.ROOT", Path(tmp)), \
+             patch("subprocess.check_output", return_value=running), patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+
+            def invoke(cmd, **kwargs):
+                if cmd[-1] == "backup-stream":
+                    raise RuntimeError("backup failed")
+                return run.return_value
+
+            run.side_effect = invoke
+            with self.assertRaisesRegex(RuntimeError, "backup failed"):
+                snapshot()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([cmd[-4:] for cmd in commands[:3]],
+                             [["stop", "-t", "45", name] for name in ("rollup-staging", "intake", "influxdb")])
+            self.assertEqual([cmd[-2:] for cmd in commands[4:]],
+                             [["start", name] for name in ("influxdb", "intake", "rollup-staging")])
+
     def test_rotates_only_after_verified_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "source"

@@ -31,6 +31,8 @@ docker compose -f compose.yaml -f compose.rollups.yaml run --rm -e ROLLUP_SINCE_
 docker compose -f compose.yaml -f compose.rollups.yaml up -d rollup-pilot
 ```
 
+For `misty/staging/synthetic`, follow the [staging enrollment and rollback steps](rollups/README.md#synthetic-staging). Staging has its own producer token and hourly cursor. The worker starts only when requested.
+
 The intake, database and optional MCP gateway publish only on host loopback. Gateway sign-in uses the deployed Sign in with Misty service at `api.utmist.ca`. The service verifies email ownership and active membership. Lighthouse owns its infra allowlist and five-minute read tokens. Provision one Lighthouse-specific `gw_` key scoped to `auth:email` and `auth:status`. Client callback, gateway connection, email sign-in and revocation instructions are in the [gateway runbook](gateway/README.md). See the [rollup runbook](rollups/README.md) for coverage, enrollment and monthly off-site verification.
 
 ## Storage and recovery on TT and NVIDIA
