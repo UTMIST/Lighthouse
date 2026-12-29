@@ -274,6 +274,40 @@ class RollupTest(unittest.TestCase):
         self.assertEqual((0, 1), (cohorts.hour(self.hour)[0]["observed"], cohorts.hour(self.hour)[2]))
         self.assertEqual(1, cohorts.hour(self.hour + HOUR)[0]["observed"])
 
+    def test_delayed_first_tick_cannot_change_a_trace_join_with_late_evidence(self):
+        self.store.events = [
+            event("early", "capture.started", self.hour, trace="a"),
+            event(None, "capture.voice_lost", self.hour + 1, trace="a"),
+            event("conflict", "capture.started", self.hour + 2, self.deadline + 1, trace="a"),
+            event("other", "capture.started", self.hour, trace="b", deployment="second"),
+            event(None, "capture.voice_lost", self.hour + 1, trace="c"),
+            # The only association between "c" and "other" arrived after correction closed.
+            event("other", "capture.drained", self.hour + 2, self.deadline + 1, trace="c"),
+        ]
+        self.tick(self.deadline + 2)
+        row = self.latest(self.hour)
+        self.assertEqual((2, 1, 1, True),
+                         (row["observed"], row["affected"], row["unknown_outcome"], row["final"]))
+        groups = self.store.bounded("workload_hours", self.hour, self.hour + HOUR)
+        self.assertEqual({"first": 1, "second": 0},
+                         {r["deployment"]: r["affected"] for r in groups if r["kind"] == "deployment"})
+        self.assertEqual(2, self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)[0]["late_count"])
+
+    def test_trace_ambiguity_uses_each_start_deadline_inclusive_in_any_order(self):
+        later = self.hour + HOUR
+        for arrival, affected in ((self.deadline, 0), (self.deadline + 1, 1)):
+            rows = [
+                event("first", "capture.started", self.hour, trace="t"),
+                event("second", "capture.started", later, arrival, trace="t"),
+                event("third", "capture.started", later + 1, self.deadline + 2, trace="t"),
+                event(None, "capture.voice_lost", later + 2, trace="t"),
+            ]
+            for ordered in (rows, reversed(rows)):
+                cohorts = Cohorts(ordered, self.deadline + HOUR)
+                self.assertEqual(affected, cohorts.hour(self.hour)[0]["affected"])
+                self.assertEqual({"observed": 2, "affected": 0, "unknown_outcome": 2},
+                                 cohorts.hour(later)[0])
+
     def test_archive_refuses_missing_day(self):
         with self.assertRaisesRegex(ValueError, "missing"):
             archive.create(self.store, self.temp.name, "2026-02", self.day - DAY, self.deadline)

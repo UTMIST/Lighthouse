@@ -52,7 +52,7 @@ class Cohorts:
         self.late_starts = defaultdict(set)
         self.outcomes = defaultdict(list)
         self.gaps = set()
-        trace_refs = defaultdict(set)
+        trace_refs = defaultdict(dict)
         trace_only = []
         for row in rows:
             accepted = int(row["accepted_ns"])
@@ -63,7 +63,13 @@ class Cohorts:
             ref = row.get("support_ref")
             trace = row.get("trace_id")
             if ref and trace:
-                trace_refs[trace].add(ref)
+                # After two distinct references have arrived, this trace is
+                # ambiguous at every later cutoff. Keep the earliest two even
+                # when Core returns events out of acceptance order.
+                refs = trace_refs[trace]
+                refs[ref] = min(accepted, refs.get(ref, accepted))
+                if len(refs) > 2:
+                    del refs[max(refs, key=refs.get)]
             if event in GAPS or int(row.get("dropped_before") or 0) > 0:
                 self.gaps.add(source // HOUR * HOUR)
             if event == START:
@@ -85,8 +91,14 @@ class Cohorts:
                     trace_only.append((trace, outcome))
         for trace, outcome in trace_only:
             refs = trace_refs[trace]
-            if len(refs) == 1:
-                self.outcomes[next(iter(refs))].append(outcome)
+            for ref in refs:
+                if ref not in self.starts:
+                    continue
+                start = self.starts[ref][0]
+                deadline = start // HOUR * HOUR + HOUR + CORRECTION
+                visible = [key for key, arrival in refs.items() if arrival <= deadline]
+                if visible == [ref]:
+                    self.outcomes[ref].append(outcome)
         self.hours = defaultdict(list)
         for ref, (start, _, deployment) in self.starts.items():
             hour = start // HOUR * HOUR
