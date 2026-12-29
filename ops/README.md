@@ -14,19 +14,42 @@ docker info --format '{{.DockerRootDir}}'
 
 A storage budget shared only by Lighthouse allows intake to read the right free-block thresholds. A directory on the multi-terabyte research filesystem reports free space for that entire filesystem. Include container logs and runtime overhead separately when the Docker data root lives outside the cap. Preserve a safe space reserve for research. Use a fresh Compose project for host installation.
 
-For the pilot’s 2 GiB primary allocation, `sudo ops/prepare-storage tt` creates a bounded local ext4 image and enables its mount. Run it from the deployment account or pass the account name as a second argument. Set `LIGHTHOUSE_ROLLUP_UID` and `LIGHTHOUSE_ROLLUP_GID` to that account’s numeric user and primary group IDs so the rollup worker can write its private state.
+For the pilot, `sudo ops/prepare-storage tt` creates a 2 GiB primary image and `sudo ops/prepare-storage nvidia` creates an 8 GiB backup image. Run each on the corresponding host from the deployment account or pass that account as a second argument. The images and mount points are fixed. Never reuse them for staging. Have the administrator provision dedicated staging storage on both hosts. On TT create private `core` (UID/GID 1500), `intake` (root) and `rollups` (deployment UID/GID) directories under the mounted root.
 
-Create the mount’s `core`, `intake` and `rollups` directories. Keep the host-only variables in the checkout’s `.lighthouse/host.env`, readable only to its operator. Use absolute paths and shell assignment syntax.
+### Pin each installation
+
+Give each installation its own operator checkout, Compose project, loopback ports, storage paths and credentials. Persist these settings in that checkout’s operator-only `.lighthouse/host.env`. This is an example for a **new** staging installation. Substitute free ports, the actual mount and the operator’s numeric IDs. Preserve the original project name and volumes for an existing installation.
 
 ```sh
+COMPOSE_PROJECT_NAME=lighthouse-staging
+LIGHTHOUSE_INTAKE_PORT=24318
+LIGHTHOUSE_INFLUX_PORT=28181
 LIGHTHOUSE_HOST_FILE=compose.host.yaml
-LIGHTHOUSE_STATE_ROOT=/srv/lighthouse
-LIGHTHOUSE_ROLLUP_STATE=/srv/lighthouse/rollups
+LIGHTHOUSE_STATE_ROOT=/srv/lighthouse-staging
+LIGHTHOUSE_ROLLUP_STATE=/srv/lighthouse-staging/rollups
+LIGHTHOUSE_ROLLUP_UID=1001
+LIGHTHOUSE_ROLLUP_GID=1001
 ```
 
-Load this file with `set -a; . ./.lighthouse/host.env; set +a` before bootstrapping or operating Compose. Start Core and intake with `python3 scripts/bootstrap.py`. Add `-f compose.host.yaml` after the other Compose files for host operation. Select the desired rollup enrollment hour before the worker’s first start. Expose only the approved HTTPS intake route and authenticated MCP route. Configure the intake route to forward only `POST /v1/logs`. Keep health, drain, Core, writer, and Collector endpoints private.
+From the checkout root, load the file **before bootstrap and every maintenance session**, including token changes, ticks, Compose and backup checks. Stop if any setting or mount is missing or belongs to another installation.
+
+```sh
+set -a
+. ./.lighthouse/host.env || exit 1
+set +a
+findmnt --mountpoint "$LIGHTHOUSE_STATE_ROOT" || exit 1
+docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" --profile staging config --services
+```
+
+Start Core and intake with `python3 scripts/bootstrap.py`. It reads exported settings, including the Core port at import. It does not load `host.env` itself. Bootstrap and producer commands pass the host overlay to Compose. Append `-f "$LIGHTHOUSE_HOST_FILE"` to manual Compose commands. Avoid project overrides. Secrets always live in this checkout’s `.lighthouse/secrets`. Keep separate private copies and backups for each installation. Do not put token values in `host.env`. Verify volume paths before first start and after restore. Existing named volumes retain their original driver options.
+
+Expose only the approved HTTPS intake route for `POST /v1/logs` and the authenticated MCP route. Keep health, drain, Core, writer and Collector private. The optional MCP gateway binds a fixed loopback port 18080. Keep it off where another gateway already owns that port.
 
 ## Daily backup
+
+Use a separate staging SSH target and forced command pointing at the staging checkout, a distinct service and timer with its own schedule, and a dedicated receiver directory and budget. The pilot example below requires those substitutions. Recovery filenames use only the UTC day. Sharing the receiver would overwrite or rotate another installation’s backups.
+
+`ops/backup-source` starts in its own checkout and sources `.lighthouse/host.env` in the fresh SSH shell **only if the file exists**. Verify it is present and correct before scheduling. The snapshot lock serializes backup sources only. Keep maintenance, manual ticks, producer add/rotate/revoke and other Compose operations out of the entire cold backup window, including restarts and catch-up runs.
 
 Run the receiver in a private checkout on NVIDIA. A dedicated SSH identity can invoke the fixed `ops/backup-source` command on TT. Restrict that identity in TT's authorized_keys to the absolute backup-source command with the OpenSSH `restrict` option. Pin the TT host key and use an NVIDIA-local SSH alias `lighthouse-tt-backup` for its address and backup identity. A scheduled run needs noninteractive access to Docker on TT and write access to the recovery directory on NVIDIA.
 
@@ -60,5 +83,16 @@ WantedBy=timers.target
 ```
 
 After a manual successful run, inspect the verified file count and bytes in the service journal and the newest archive’s modification time. Enable the timer with `systemctl --user enable --now lighthouse-backup.timer`. Schedule the cold-backup window to avoid planned research and producer bursts. The snapshot includes sensitive operational records; keep its directory private.
+
+### Verify the restored staging cursor
+
+Before resuming an enrolled staging worker, check the restored tree for `rollups/lighthouse-staging.sqlite`. Backup verification permits an empty rollup directory. Open the restored cursor read-only and compare `first_hour` and `next_hour` with the expected enrollment and last checkpoint.
+
+```sh
+sqlite3 -readonly /path/to/new-recovery/rollups/lighthouse-staging.sqlite \
+  'PRAGMA integrity_check; SELECT key, ns FROM progress ORDER BY key;'
+```
+
+Stop on missing or inconsistent state. Linux restore as root adjusts Core ownership only. Give the restored `rollups` directory and its contents to `LIGHTHOUSE_ROLLUP_UID:LIGHTHOUSE_ROLLUP_GID` and verify the worker can create its lock, update SQLite and read its own checkout’s `influx-token`. Confirm the host overlay and rollup bind both use the recovered paths before starting services.
 
 To rehearse without either host, run `python3 -m ops.restore_check`. This uses a disposable on-disk Core, writes a production-shaped daily result and an expired hourly control, rotates three recovery points, then starts Core on the restored files and queries both tiers. It verifies the definition, observed/affected counts and partial coverage. Live recovery also needs the separately escrowed secrets and access configuration.

@@ -4,7 +4,7 @@ Lighthouse answers operational questions about Misty recordings through InfluxDa
 
 ## Run the local pilot
 
-Use Docker Compose and Python 3.10 or later. Bootstrap creates fresh project credentials in the owner-only `.lighthouse/secrets` directory and checks effective retention in Core. Keep this directory private. To issue a credential for another enrolled producer, use `python3 scripts/producer.py add PRODUCER ENVIRONMENT` and store the generated token in that producer’s private runtime configuration. Use a separate Compose project and separate operator checkout for each installation.
+Use Docker Compose and Python 3.10 or later. Bootstrap creates fresh project credentials in the owner-only `.lighthouse/secrets` directory and checks effective retention in Core. Keep this directory private. To issue a credential for another enrolled producer, use `python3 scripts/producer.py add PRODUCER ENVIRONMENT` and store the generated token in that producer’s private runtime configuration. Use a separate Compose project and operator checkout for each installation. For [synthetic staging](rollups/README.md#synthetic-staging), follow the dedicated host setup before bootstrap. The following steps target the local pilot.
 
 ```sh
 python3 scripts/bootstrap.py
@@ -31,19 +31,17 @@ docker compose -f compose.yaml -f compose.rollups.yaml run --rm -e ROLLUP_SINCE_
 docker compose -f compose.yaml -f compose.rollups.yaml up -d rollup-pilot
 ```
 
-For `misty/staging/synthetic`, follow the [staging enrollment and rollback steps](rollups/README.md#synthetic-staging). Staging has its own producer token and hourly cursor. The worker starts only when requested.
-
 The intake, database and optional MCP gateway publish only on host loopback. Gateway sign-in uses the deployed Sign in with Misty service at `api.utmist.ca`. The service verifies email ownership and active membership. Lighthouse owns its infra allowlist and five-minute read tokens. Provision one Lighthouse-specific `gw_` key scoped to `auth:email` and `auth:status`. Client callback, gateway connection, email sign-in and revocation instructions are in the [gateway runbook](gateway/README.md). See the [rollup runbook](rollups/README.md) for coverage, enrollment and monthly off-site verification.
 
 ## Storage and recovery on TT and NVIDIA
 
-Place TT's Core data, intake ledger and rollup state on a dedicated, hard-limited local filesystem. Set `LIGHTHOUSE_STATE_ROOT` to its absolute mount point, `LIGHTHOUSE_ROLLUP_STATE` to its `rollups` directory, and `LIGHTHOUSE_HOST_FILE=compose.host.yaml` before bootstrap. Create `core`, `intake`, and `rollups` inside that mount. Verify the mount and quota before starting services. Include the host overlay in subsequent Compose commands on TT. If a fresh deployment already used Compose's default volumes, select a fresh project or perform a verified cold migration before opting into host bind mounts. Compose persists local-driver options at volume creation.
+[Pin each installation](ops/README.md#pin-each-installation) to its own project, capped filesystem, ports and private checkout. Load its `.lighthouse/host.env` before bootstrap and every maintenance session. If a fresh deployment already used Compose's default volumes, select a fresh project or perform a verified cold migration before opting into host bind mounts.
 
 Docker stores image layers and container logs under its own data root. Include their measured footprint in the host allocation. Keep rotated log size/count bounded for every always-on service, or place the Docker data root for Lighthouse on its own budgeted filesystem. Intake samples actual free blocks from the data and ledger filesystems. It warns at 70%, pauses at 85% and resumes below 70%. Daily production summaries keep counts and coverage when individual logs expire. A backup retains a recovery point on its independent rotation schedule.
 
 The backup sender briefly stops the project's active rollup, intake, Collector, writer and database in order, streams their state, and restarts them in reverse order. Producers use bounded queues or report drops during the pause. The receiver verifies an end-to-end SHA-256 manifest before rotating its two UTC daily recovery points. A failed candidate preserves earlier points. It includes the InfluxDB catalog/WAL and persisted data, identity ledger, rollup cursors and metric definitions. Keep producer credentials, the Core offline admin file and gateway configuration in the club’s private credential backup.
 
-Run the following from **NVIDIA**, with its own trusted, noninteractive SSH identity for TT. Set the two paths to the actual installation and the root of a dedicated local NVIDIA filesystem. For a schedule, use the example systemd service and timer in [ops](ops/README.md). A source checkout is also needed on NVIDIA for the receiver. An example for an 8 GiB backup allocation follows.
+Run the following from **NVIDIA**, with its own trusted, noninteractive SSH identity for TT. Set the two paths to the actual installation and the root of a dedicated local NVIDIA filesystem. For a schedule, use the example systemd service and timer in [ops](ops/README.md). A source checkout is also needed on NVIDIA for the receiver. The pilot example below assumes an 8 GiB allocation. Follow the [backup isolation and scheduling rules](ops/README.md#daily-backup) before configuring any receiver.
 
 ```sh
 set -o pipefail
@@ -51,7 +49,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes lighthouse-tt-backup 'cd ~/lig
   python3 ops/backup.py receive /srv/lighthouse-backups/recovery --budget-bytes 8589934592
 ```
 
-Inspect `lighthouse-YYYY-MM-DD.tar` and its modification time for the latest successful run. Restore into a new path. Existing destinations are refused. On Linux, perform the isolated restore as its administrator so the Core files can be assigned to the image's UID 1500. Recover credentials separately. On full-host replacement point Core and the workers at the recovered directories and reuse node ID `lighthouse`. Verify the database and definitions before admitting producers.
+Inspect `lighthouse-YYYY-MM-DD.tar` and its modification time for the latest successful run. Restore into a new path. Existing destinations are refused. On Linux, perform the isolated restore as its administrator so the Core files can be assigned to the image's UID 1500. Recover credentials separately. On full-host replacement point Core and the workers at the recovered directories and reuse node ID `lighthouse`. Verify the database, definitions and [restored staging cursor and permissions](ops/README.md#verify-the-restored-staging-cursor) before admitting producers.
 
 ```sh
 python3 ops/backup.py verify /path/to/lighthouse-YYYY-MM-DD.tar

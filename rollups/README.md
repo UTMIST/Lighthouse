@@ -17,22 +17,25 @@ This enrolls `misty/pilot/synthetic`. The optional staging worker enrolls `misty
 
 ## Synthetic staging
 
-Use a dedicated operator checkout and Compose project with fresh credentials, data volumes and rollup state. Set a distinct `COMPOSE_PROJECT_NAME` and free loopback ports (`LIGHTHOUSE_INTAKE_PORT` and `LIGHTHOUSE_INFLUX_PORT`) before bootstrap if other installations share this host. On a shared pilot host also follow the [storage setup](../ops/README.md#install-on-a-capped-filesystem) with dedicated paths. Approved MCP readers can query all environments in their installation. The intake drain barrier is shared across that installation, so outstanding deliveries can delay another stream’s finalization.
+Use [a dedicated staging installation](../ops/README.md#pin-each-installation). Persist and load its `.lighthouse/host.env` before bootstrap and every maintenance session. Keep enrollment, ticks, token changes and Compose outside [cold backup windows](../ops/README.md#daily-backup). Never share production intake. Approved MCP readers can query all environments in one installation. A stalled staging outbox can block the shared drain until production inputs expire, permanently leaving production coverage partial.
 
 After bootstrap, run these commands from that checkout. Set the first enrollment hour to the UTC start hour of the earliest synthetic recording to include. The example selects the previous hour.
 
 ```sh
+set -a
+. ./.lighthouse/host.env || exit 1
+set +a
 python3 scripts/producer.py add misty staging
 staging_hour=$(python3 -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)-timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z"))')
-docker compose -f compose.yaml -f compose.rollups.yaml run --rm -e ROLLUP_SINCE_UTC="$staging_hour" rollup-staging python -m rollups tick
-docker compose -f compose.yaml -f compose.rollups.yaml up -d rollup-staging
+docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" run --rm -e ROLLUP_SINCE_UTC="$staging_hour" rollup-staging python -m rollups tick
+docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" up -d rollup-staging
 ```
 
 Keep the generated credential in private runtime configuration and use it only for synthetic Misty observations. Intake derives the producer and environment from the token and rejects the whole batch if any record omits `traffic` or supplies a value other than `synthetic`. The producer is responsible for generating synthetic inputs. Never relabel real activity. Leave `ROLLUP_SINCE_UTC` unset on later runs to resume `lighthouse-staging.sqlite` under the configured rollup state directory.
 
-Check [the incident queries](../gateway/context/lighthouse.md#find-a-recording) with `env=staging` and `traffic=synthetic`. For hourly statistics, use those values in **both** filters of the example below. After the first completed hour, verify the observed, affected and unknown totals against the fixture. The staging worker never reads or publishes daily totals and cannot export a monthly archive. Coverage stays unknown without independent evidence.
+`pilot/verify.py` queries only the pilot environment. For staging, check [the incident queries](../gateway/context/lighthouse.md#find-a-recording) with `env=staging` and `traffic=synthetic`. For hourly statistics, use those values in **both** filters of the example below. After the first completed hour, verify the observed, affected and unknown totals against the fixture. The staging worker never reads or publishes daily totals and cannot export a monthly archive. Coverage stays unknown without independent evidence.
 
-To disable staging, stop the producer’s export, revoke its token with `python3 scripts/producer.py revoke misty staging` and run `docker compose -f compose.yaml -f compose.rollups.yaml stop rollup-staging`. Revocation recreates intake. Already accepted observations remain subject to normal delivery and expiry. Preserve the cursor for a later restart.
+To disable staging, stop the producer’s export, revoke its token with `python3 scripts/producer.py revoke misty staging` and run `docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" stop rollup-staging`. Revocation recreates intake. Already accepted observations remain subject to normal delivery and expiry. Preserve the cursor for a later restart. After recovery [verify the staging cursor and permissions](../ops/README.md#verify-the-restored-staging-cursor) before resuming.
 
 ## How the counts work
 

@@ -1,10 +1,12 @@
 import io
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from ops.backup import PARTS, receive, restore, snapshot, stream
+from rollups.worker import state_db
 
 
 class RotationTest(unittest.TestCase):
@@ -38,6 +40,9 @@ class RotationTest(unittest.TestCase):
             (src / "core/lighthouse/state").write_bytes(b"test checkpoint")
             (src / "intake/intake.sqlite3").write_bytes(b"test ledger")
             (src / "definitions/metric.txt").write_bytes(b"test definition")
+            progress = [("first_hour", 0), ("next_hour", 3600 * 10**9)]
+            with state_db(src / "rollups", "lighthouse-staging") as db:
+                db.executemany("INSERT INTO progress VALUES(?,?)", progress)
             archive = io.BytesIO()
             stream(src, archive)
             data = archive.getvalue()
@@ -55,5 +60,12 @@ class RotationTest(unittest.TestCase):
             self.assertEqual((output / "core/lighthouse/state").read_bytes(), b"test checkpoint")
             self.assertEqual((output / "intake/intake.sqlite3").read_bytes(), b"test ledger")
             self.assertEqual((output / "definitions/metric.txt").read_bytes(), b"test definition")
+            cursor = output / "rollups/lighthouse-staging.sqlite"
+            db = sqlite3.connect(cursor.as_uri() + "?mode=ro", uri=True)
+            try:
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                self.assertEqual(db.execute("SELECT key, ns FROM progress ORDER BY key").fetchall(), progress)
+            finally:
+                db.close()
             with self.assertRaises(ValueError):
                 restore(dest / "lighthouse-2026-01-03.tar", output)
