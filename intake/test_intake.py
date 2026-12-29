@@ -77,6 +77,29 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(self.ledger.pending("timeline"), [])
         self.assertEqual(json.loads(self.ledger.pending("raw")[0][2])["accepted_ns"], self.now - NS)
 
+    def test_only_positive_misty_drop_reports_extend_workflow_mark_retention(self):
+        staging = {"producer": "misty", "environment": "staging"}
+        other = dict(staging, producer="other")
+        mark = dict(component="discord-bot", operation="answer", event_name="admitted",
+                    traffic="synthetic", elapsed_ms=13, dropped_before=7)
+        batch = envelope([(self.now, dict(mark, event_id="gap")),
+                          (self.now, dict(mark, event_id="clean", dropped_before=0))])
+        for identity in (staging, other):
+            self.ledger.reserve(records(batch, identity, self.now))
+        self.assertEqual(len(self.ledger.pending("raw")), 4)
+        self.now += 2 * DAY
+        self.assertEqual(self.ledger.pending("raw"), [])
+        late = envelope([(self.now - 2 * DAY, dict(mark, event_id="late"))])
+        with self.assertRaises(BadInput):
+            records(late, other, self.now)
+        self.ledger.reserve(records(late, staging, self.now))
+        retained = [json.loads(data) for _, _, data in self.ledger.pending("timeline")]
+        self.assertCountEqual([r["event_id"] for r in retained], ["gap", "late"])
+        self.assertTrue(all(r["producer"] == "misty" and r["dropped_before"] == 7 and
+                            "elapsed_ms" not in r for r in retained))
+        self.now += 5 * DAY
+        self.assertEqual(self.ledger.pending("timeline"), [])
+
     def test_misty_staging_requires_explicit_synthetic_traffic_for_whole_batch(self):
         staging = {"producer": "misty", "environment": "staging"}
         attrs = {"event_name": "capture.started", "operation": "recording", "component": "discord-bot",

@@ -80,8 +80,11 @@ def scalar(key, value):
 
 
 def timeline_eligible(fields):
-    names = MISTY_TIMELINE_NAMES if fields["producer"] == "misty" else TIMELINE_NAMES
-    return fields["event_name"] in names
+    if fields["producer"] == "misty":
+        # Coverage is evaluated after the raw tier has expired. Any Misty
+        # receipt can report a gap, including a normally raw-only workflow mark.
+        return fields["event_name"] in MISTY_TIMELINE_NAMES or fields.get("dropped_before", 0) > 0
+    return fields["event_name"] in TIMELINE_NAMES
 
 
 def project(log, identity, now):

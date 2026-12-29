@@ -221,6 +221,19 @@ class RollupTest(unittest.TestCase):
         scope = "producer='misty' AND environment='production' AND traffic='live'"
         self.assertEqual([], self.store.read_hours(self.day, self.day + DAY, scope))
 
+    def test_staging_workflow_drop_overrides_positive_coverage_attestation(self):
+        tags = {"producer": "misty", "environment": "staging", "traffic": "synthetic"}
+        proof = {"producer_continuous": True, "pipeline_continuous": True, "no_drops": True}
+        self.store.write("hourly", [Point("coverage_hours", tags, proof, self.hour)])
+        self.store.events = [
+            event("r", "capture.started", self.hour, **tags),
+            dict(event(None, "admitted", self.hour + 1, **tags), operation="answer", dropped_before=7),
+        ]
+        self.tick(self.deadline, "staging")
+        row = self.latest(self.hour, "staging")
+        self.assertEqual((1, False, "reported_gap", True),
+                         (row["observed"], row["coverage_complete"], row["coverage_reason"], row["final"]))
+
     def test_partial_hour_can_still_have_surviving_observations(self):
         self.store.events = [event("r", "capture.started", self.hour + HOUR - 1)]
         self.tick(self.hour + TIMELINE + HOUR // 2, since=self.hour)
