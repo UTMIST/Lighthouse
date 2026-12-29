@@ -13,17 +13,18 @@ Use the richest available tier for each disjoint interval. Source time is `time`
 
 ## Find a recording
 
-Pass actual UTC bounds and the dated support reference from the fixture replay in query_sql's params object. Set `env=pilot` and `traffic=synthetic` for the local replay, or `env=staging` and `traffic=synthetic` for staging. Use `env=production` and `traffic=live` for production investigations. Keep all three scope fields fixed across queries.
+Pass the support reference from the bot or fixture replay in query_sql's params object. Start with the UTC date on that reference, from midnight inclusive to the next midnight exclusive. Set `env=pilot` and `traffic=synthetic` for the local replay, or `env=staging` and `traffic=synthetic` for staging. Use `env=production` and `traffic=live` for production investigations. Keep all three scope fields fixed across queries.
 
 ```sql
 SELECT time, producer, event_id, trace_id, deployment
 FROM logs
 WHERE producer = 'misty' AND environment = $env AND traffic = $traffic AND support_ref = $ref
+  AND event_name = 'capture.started'
   AND time >= CAST($start AS TIMESTAMP) AND time < CAST($end AS TIMESTAMP)
 ORDER BY time, producer, event_id LIMIT 100
 ```
 
-Use the returned trace and a narrower interval to reconstruct the sequence. Preserve the UTC interval, producer, environment, traffic, event ID and deployment when reporting specific events.
+Use the full trace ID to reconstruct the sequence. Check for multiple matching starts before attributing an outcome. Reset the bounds for this query to include the request before capture and any later stop, save and delivery retries. A start at 23:59 UTC can have every outcome on the next day. Continue through the last recovery attempt, splitting the search at retention boundaries. Preserve the UTC interval, producer, environment, traffic, event ID and deployment when reporting specific events.
 
 ```sql
 SELECT time, producer, environment, event_id, component, event_name, deployment
@@ -32,6 +33,8 @@ WHERE producer = 'misty' AND environment = $env AND traffic = $traffic AND trace
   AND time >= CAST($start AS TIMESTAMP) AND time < CAST($end AS TIMESTAMP)
 ORDER BY time, producer, event_id LIMIT 200
 ```
+
+The synthetic Misty relay sets `support_ref` only on the capture start. If that event is missing or expired, later evidence may still be retained. For a bot reference ending in exactly 16 lowercase hexadecimal digits, use the same bounded trace query with `trace_id LIKE $mask` and pass a percent sign followed by those digits as `mask`. Treat matches as candidates and report the missing start or any ambiguity. The local replay uses a different 12-digit prefix, so the suffix lookup does not apply.
 
 For a Rain job use producer, environment, cluster and job_id together. If the result is capped, page after the last ordered tuple within the same interval or narrow the interval. Check recording capture, document save, and link delivery independently. A posted link can coexist with capture.voice_lost.
 
