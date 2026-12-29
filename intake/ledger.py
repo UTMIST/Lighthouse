@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 
-from events import BadInput, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_NAMES, TIMELINE_WINDOW
+from events import BadInput, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_eligible
 
 
 class Ledger:
@@ -48,7 +48,7 @@ class Ledger:
                     fields = {**fields, "accepted_ns": now}
                     raw = json.dumps(fields) if stamp > now - RAW_WINDOW else None
                     timeline = None
-                    if fields["event_name"] in TIMELINE_NAMES:
+                    if timeline_eligible(fields):
                         timeline = json.dumps({k: v for k, v in fields.items() if k not in RAW_INTS | RAW_TEXT})
                     if not raw and not timeline or stamp <= now - TIMELINE_WINDOW:
                         raise BadInput("source timestamp outside eligible tier", 422)

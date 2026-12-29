@@ -7,8 +7,20 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from events import BadInput, DAY, NS, envelope, records
+from events import BadInput, DAY, MISTY_TIMELINE_NAMES, NS, envelope, records
 from ledger import Ledger
+
+# Pinned recording_events from UTMIST/Misty@860dd08, packages/auth/platform_auth/telemetry_contract.json.
+RECORDING_MARKERS = """
+    stop.request stop.response stop.error stop.drain_confirmed stop.drain_timed_out
+    stop.drain_disconnected stop.drain_unknown record.saved_requested record.pdf_requested
+    capture.started capture.start_denied capture.start_failed capture.stop_requested
+    capture.empty_channel capture.voice_lost capture.stream_lost capture.moved capture.drained
+    capture.drain_error capture.end_signal_error save.confirmed save.pending save.accepted
+    save.failed save.uncertain save.unavailable link.acknowledged link.send_acknowledged
+    link.posted link.failed link.uncertain link.pending link.not_attempted link.disabled
+    pdf.posting pdf.posted pdf.error pdf.uncertain notice.error
+""".split()
 
 
 class Acceptance(unittest.TestCase):
@@ -24,6 +36,46 @@ class Acceptance(unittest.TestCase):
         batch = envelope([(self.now - age, {"event_id": event_id, "event_name": name,
                            "component": "fixture", "operation": "recording", "elapsed_ms": 13})])
         return records(batch, identity or self.identity, self.now)[0]
+
+    def test_all_misty_recording_markers_reach_compact_timeline_after_raw_expiry(self):
+        shared = {"start", "end", "telemetry.heartbeat", "telemetry.dropped", "telemetry.export_failed"}
+        self.assertEqual(MISTY_TIMELINE_NAMES, shared | set(RECORDING_MARKERS))
+        rows = [self.row(name, name, age=7 * DAY - 1) for name in RECORDING_MARKERS]
+        self.ledger.reserve(rows)
+        self.ledger.reserve(rows)
+        self.assertEqual(self.ledger.pending("raw"), [])
+        retained = [json.loads(data) for _, _, data in self.ledger.pending("timeline")]
+        self.assertCountEqual([r["event_name"] for r in retained], RECORDING_MARKERS)
+        self.assertTrue(all("elapsed_ms" not in r for r in retained))
+        self.now += 1
+        self.assertEqual(self.ledger.pending("timeline"), [])
+        with self.assertRaises(BadInput) as expired:
+            self.row("late", "link.failed", age=7 * DAY)
+        self.assertEqual(expired.exception.code, 422)
+
+    def test_retention_expansion_excludes_unknown_events_and_other_producers(self):
+        other = {"producer": "other", "environment": "pilot"}
+        rows = [self.row("a", "link.failed"), self.row("b", "link.debug"),
+                self.row("c", "link.failed", identity=other)]
+        self.ledger.reserve(rows)
+        self.assertEqual(len(self.ledger.pending("raw")), 3)
+        self.assertEqual([json.loads(data)["event_id"] for _, _, data in self.ledger.pending("timeline")], ["a"])
+        self.now += 2 * DAY
+        self.assertEqual(self.ledger.pending("raw"), [])
+        self.assertEqual(len(self.ledger.pending("timeline")), 1)
+        for name, identity in (("link.failed", other), ("link.debug", self.identity)):
+            with self.assertRaises(BadInput) as expired:
+                self.row("d", name, age=2 * DAY, identity=identity)
+            self.assertEqual(expired.exception.code, 422)
+
+    def test_replay_does_not_promote_pre_upgrade_raw_only_rows(self):
+        row = self.row("legacy", "save.failed")
+        with patch("ledger.timeline_eligible", return_value=False):
+            self.ledger.reserve([row])
+        self.now += NS
+        self.ledger.reserve([row])
+        self.assertEqual(self.ledger.pending("timeline"), [])
+        self.assertEqual(json.loads(self.ledger.pending("raw")[0][2])["accepted_ns"], self.now - NS)
 
     def test_batch_conflict_rolls_back_other_new_records(self):
         self.ledger.reserve([self.row("a")])

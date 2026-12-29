@@ -24,6 +24,16 @@ TIMELINE_NAMES = {
     "pdf.posting", "pdf.posted", "save.pending", "save.confirmed", "link.pending",
     "link.posted", "telemetry.heartbeat", "telemetry.dropped", "telemetry.export_failed",
 }
+# Preserve the original shared policy. Only Misty enrolls the additional recording
+# transitions, including negative outcomes and acknowledgments of individual steps.
+MISTY_TIMELINE_NAMES = TIMELINE_NAMES | {
+    "stop.error", "stop.drain_timed_out", "stop.drain_unknown",
+    "capture.start_denied", "capture.start_failed", "capture.empty_channel",
+    "capture.stream_lost", "capture.moved", "capture.drain_error", "capture.end_signal_error",
+    "save.accepted", "save.failed", "save.uncertain", "save.unavailable",
+    "link.acknowledged", "link.send_acknowledged", "link.failed", "link.uncertain",
+    "link.not_attempted", "link.disabled", "pdf.error", "pdf.uncertain", "notice.error",
+}
 SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}\Z")
 IDS = {"trace_id": 32, "link_trace_id": 32, "span_id": 16, "parent_span_id": 16, "link_span_id": 16}
 
@@ -69,6 +79,11 @@ def scalar(key, value):
     return word
 
 
+def timeline_eligible(fields):
+    names = MISTY_TIMELINE_NAMES if fields["producer"] == "misty" else TIMELINE_NAMES
+    return fields["event_name"] in names
+
+
 def project(log, identity, now):
     if not isinstance(log, dict):
         raise BadInput("invalid log record")
@@ -102,7 +117,7 @@ def project(log, identity, now):
         raise BadInput("invalid traffic")
     fields.setdefault("traffic", "live")
     fields.update(identity)
-    if stamp <= now - RAW_WINDOW and fields["event_name"] not in TIMELINE_NAMES:
+    if stamp <= now - RAW_WINDOW and not timeline_eligible(fields):
         raise BadInput("raw-only observation has expired", 422)
     return stamp, fields
 
