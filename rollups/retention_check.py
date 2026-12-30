@@ -66,12 +66,13 @@ def check(store, tmp):
         for log in batch:
             attrs = {a["key"]: next(iter(a["value"].values())) for a in log["attributes"]}
             if attrs["event_name"] in INTERESTING:
-                markers.append((int(log["timeUnixNano"]), attrs))
+                markers.append((int(log["timeUnixNano"]), dict(attrs, trace_id=log["traceId"])))
         baseline = next(t for t, a in markers if a["event_name"] == "capture.started")
         for t, a in markers:
             ns = start + t - baseline
             tags = dict(producer="misty", environment="production", event_id=a["event_id"])
             fields = dict(event_name=a["event_name"], support_ref=a["support_ref"], deployment=case, traffic="live",
+                          trace_id=a["trace_id"], dropped_before=0,
                           accepted_ns=deadline - SECOND if a["event_name"] == "capture.voice_lost" else ns)
             events.append(Point("logs", tags, fields, ns))
     marker = Point("logs", dict(events[0].tags, event_id="live-raw-control"),
