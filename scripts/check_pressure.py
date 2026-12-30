@@ -18,7 +18,7 @@ BUDGET = Path("/var/lib/influxdb3/data")
 
 def inside():
     sys.path.insert(0, "/app")
-    from events import envelope
+    from events import DAY, envelope
     from server import Handler, Intake, Server, TIER_URLS
 
     registry = Path("/run/secrets/producer-registry")
@@ -86,13 +86,33 @@ def inside():
     print("8 MiB filesystem: warned at 75%, refused at 87.5%, stayed paused at 75% "
           "after restart, resumed at 62.5%. Outbox recovered a downstream 503 with original arrival.")
 
+    # Fill the *ledger* filesystem with actual delivered rows, then age them
+    # out. Never truncate the ledger, WAL or an unrelated file to resume.
+    ledger = app.ledger
+    stamp = time.time_ns() - DAY
+    for batch in range(2000):
+        keys = ledger.reserve([(stamp, dict(point, producer="quota-check", environment="pilot",
+                                            event_id=f"load-{batch}-{i}")) for i in range(256)])
+        for tier in TIER_URLS:
+            ledger.delivered(tier, keys)
+        if app.pressure() == "paused":
+            break
+    assert app.pressure() == "paused" and post() == 503
+    ledger.clock = lambda: stamp + 7 * DAY
+    for _ in range(1000):
+        ledger.clean()
+        if app.pressure() == "ok":
+            break
+    assert app.pressure() == "ok" and post() == 200
+    print("64 MiB ledger: expiry and incremental reclamation resumed HTTP admission.")
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--inside"]:
         inside()
     else:
         subprocess.run(["docker", "run", "--rm", "--network", "none",
-                        "--tmpfs", "/var/lib/lighthouse:rw,size=8m",
+                        "--tmpfs", "/var/lib/lighthouse:rw,size=64m",
                         "--tmpfs", "/var/lib/influxdb3/data:rw,size=8m",
                         "-v", str(ROOT / "intake") + ":/app:ro",
                         "-v", str(Path(__file__).resolve()) + ":/check.py:ro",

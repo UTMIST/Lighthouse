@@ -45,6 +45,22 @@ Start Core and intake with `python3 scripts/bootstrap.py`. It reads exported set
 
 Expose only the approved HTTPS intake route for `POST /v1/logs` and the authenticated MCP route. Keep health, drain, Core, writer and Collector private. The optional MCP gateway binds a fixed loopback port 18080. Keep it off where another gateway already owns that port.
 
+## Ledger capacity and upgrades
+
+Size the cap for the measured **aggregate** arrival rate, seven days of identities and digests, index overhead, delayed payloads, the WAL and concurrent Core growth. A missed timeline delivery can keep its digest and cutoff for 14 days after acceptance. The default per-producer burst limit of 6,000 records per minute sustained for seven days would exceed 3.8 GB for the two 32-byte hashes alone. It is unsafe to assume that rate fits the 2 GiB pilot. Include cleanup and catch-up writes in the spare space. Measure allocated bytes with `du -B1 "$LIGHTHOUSE_STATE_ROOT/intake"` at baseline, during representative replay, after an outage and after expiry. Reduce `LIGHTHOUSE_RECORDS_PER_MINUTE` or expand storage before enrolling a producer if combined projected use reaches 70%.
+
+New ledgers use SQLite incremental vacuum. Cleanup removes expired payloads and identities in small transactions and returns free pages to the filesystem in batches. Logical tier cutoffs still apply immediately. Reclamation can take many passes. A paused installation may need a larger cap if unexpired data, Core or other files keep usage above 70%. Never delete or truncate the ledger or WAL to force a restart. Run `python3 scripts/check_pressure.py` on a disposable Docker host to rehearse a pause and recovery from actual ledger expiry.
+
+An existing ledger with automatic vacuum disabled keeps working and warns at startup. Schedule this one-time upgrade before relying on automatic pressure recovery. First verify a cold backup, load the installation settings and stop producer traffic. Keep other maintenance and backups outside this window. Allow at least twice the ledger size plus 16 MiB of free scratch space and preserve the installation reserve. With the host bind layout, run from the checkout root:
+
+```sh
+docker compose -f compose.yaml -f "$LIGHTHOUSE_HOST_FILE" stop intake
+sudo python3 ops/upgrade_ledger.py "$LIGHTHOUSE_STATE_ROOT/intake/intake.sqlite3"
+docker compose -f compose.yaml -f "$LIGHTHOUSE_HOST_FILE" start intake
+```
+
+Check each command before continuing. The upgrader requires exclusive access, checks integrity and free space before rebuilding, and verifies the result. A failed preflight leaves the old mode intact. If space is short, increase the cap first. Investigate any integrity error and restore from a verified snapshot before resuming. For local named volumes, stop intake, then use `docker compose run --rm --no-deps -v "$PWD/ops:/ops:ro" intake python -B /ops/upgrade_ledger.py /var/lib/lighthouse/intake.sqlite3` for the middle step and start intake in the same project. Check the pressure status, logs, pending work and a synthetic replay before restoring traffic.
+
 ## Daily backup
 
 Use a separate staging SSH target and forced command pointing at the staging checkout, a distinct service and timer with its own schedule, and a dedicated receiver directory and budget. The pilot example below requires those substitutions. Recovery filenames use only the UTC day. Sharing the receiver would overwrite or rotate another installation’s backups.

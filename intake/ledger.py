@@ -3,10 +3,16 @@
 import hashlib
 import json
 import sqlite3
+import sys
 import threading
 import time
 
 from events import BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_eligible
+
+# Bound writes in each cleanup transaction. Keep enough headroom for the
+# checkpoint and page moves even while admission is paused.
+CLEAN_BATCH = 256
+RECLAIM_PAGES = 256
 
 
 class Ledger:
@@ -15,10 +21,12 @@ class Ledger:
         self.lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript("""
+            PRAGMA auto_vacuum=INCREMENTAL;
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             PRAGMA secure_delete=ON;
-            PRAGMA journal_size_limit=4194304;
+            PRAGMA wal_autocheckpoint=256;
+            PRAGMA journal_size_limit=1048576;
             CREATE TABLE IF NOT EXISTS observations (
                 identity BLOB PRIMARY KEY, digest BLOB NOT NULL,
                 source_ns INTEGER NOT NULL, accepted_ns INTEGER NOT NULL,
@@ -27,9 +35,16 @@ class Ledger:
             CREATE INDEX IF NOT EXISTS source_age ON observations(source_ns);
             CREATE INDEX IF NOT EXISTS pending_raw ON observations(accepted_ns) WHERE raw IS NOT NULL;
             CREATE INDEX IF NOT EXISTS pending_timeline ON observations(accepted_ns) WHERE timeline IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS expiring_raw ON observations(source_ns) WHERE raw IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS drain_timeline ON observations(accepted_ns)
+                WHERE timeline IS NOT NULL OR missed=1;
             CREATE TABLE IF NOT EXISTS pressure (paused INTEGER NOT NULL);
             INSERT INTO pressure SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM pressure);
         """)
+        self.incremental = self.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        if not self.incremental:
+            print("Legacy intake ledger cannot reclaim free pages. Schedule the offline ledger upgrade.",
+                  file=sys.stderr, flush=True)
 
     def reserve(self, rows):
         keys = []
@@ -92,16 +107,34 @@ class Ledger:
                 raise BadInput("delivery crossed a retention boundary", 422)
 
     def clean(self):
-        with self.lock, self.db:
+        with self.lock:
             now = self.clock()
-            self.db.execute("UPDATE observations SET raw=NULL WHERE source_ns<=? AND raw IS NOT NULL",
-                            (now - RAW_WINDOW,))
-            # A missed delivery keeps blocking finalization through its recovery
-            # margin. Retain only the cutoff and digests once the timeline expires.
-            self.db.execute("UPDATE observations SET timeline=NULL,missed=1 WHERE source_ns<=? AND timeline IS NOT NULL",
-                            (now - TIMELINE_WINDOW,))
-            self.db.execute("DELETE FROM observations WHERE source_ns<=? AND (missed=0 OR accepted_ns<=?)",
-                            (now - TIMELINE_WINDOW, now - 2 * TIMELINE_WINDOW))
+            # Limit work per retry tick after outages. Apply the raw and timeline
+            # cutoffs in pending() regardless of the physical cleanup backlog.
+            for _ in range(4):
+                with self.db:
+                    raw = self.db.execute("""
+                        UPDATE observations SET raw=NULL WHERE rowid IN (
+                          SELECT rowid FROM observations INDEXED BY expiring_raw
+                          WHERE source_ns<=? AND raw IS NOT NULL LIMIT ?)
+                    """, (now - RAW_WINDOW, CLEAN_BATCH))
+                    # Keep missed deliveries blocking finalization through the recovery margin.
+                    timeline = self.db.execute("""
+                        UPDATE observations SET timeline=NULL,missed=1 WHERE rowid IN (
+                          SELECT rowid FROM observations WHERE source_ns<=? AND timeline IS NOT NULL LIMIT ?)
+                    """, (now - TIMELINE_WINDOW, CLEAN_BATCH))
+                    expired = self.db.execute("""
+                        DELETE FROM observations WHERE rowid IN (
+                          SELECT rowid FROM observations WHERE source_ns<=? AND raw IS NULL AND timeline IS NULL
+                          AND (missed=0 OR accepted_ns<=?) LIMIT ?)
+                    """, (now - TIMELINE_WINDOW, now - 2 * TIMELINE_WINDOW, CLEAN_BATCH))
+                if max(raw.rowcount, timeline.rowcount, expired.rowcount) < CLEAN_BATCH:
+                    break
+            if self.incremental and self.db.execute("PRAGMA freelist_count").fetchone()[0]:
+                # Step the pragma to completion. A single execute() releases only
+                # one page. Checkpoint so statvfs sees the reclaimed file blocks.
+                self.db.execute(f"PRAGMA incremental_vacuum({RECLAIM_PAGES})").fetchall()
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
     def drain(self, through):
         with self.lock:

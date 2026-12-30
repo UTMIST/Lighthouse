@@ -1,0 +1,109 @@
+"""Exercise real SQLite page allocation and the maintenance upgrade offline."""
+from contextlib import closing, redirect_stderr
+import io
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from events import DAY
+from ledger import Ledger
+from ops.upgrade_ledger import upgrade
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "intake.sqlite3"
+        self.now = 100 * DAY
+
+    def open(self):
+        ledger = Ledger(self.path, clock=lambda: self.now)
+        self.addCleanup(ledger.db.close)
+        return ledger
+
+    def row(self, key):
+        return self.now, dict(producer="misty", environment="pilot", event_name="start",
+                              event_id=str(key), component="discord-bot", operation="recording",
+                              traffic="synthetic", trace_id="a" * 32)
+
+    def test_paused_ledger_reclaims_allocated_blocks_and_preserves_gap(self):
+        ledger = self.open()
+        self.assertTrue(ledger.incremental)
+        for batch in range(20):
+            keys = ledger.reserve([self.row(batch * 256 + j) for j in range(256)])
+            for tier in ("timeline", "raw"):
+                ledger.delivered(tier, keys)
+        ledger.reserve([self.row("missed")])
+        self.now += DAY
+        survivor = self.row("survivor")
+        ledger.reserve([survivor])
+
+        def allocated():
+            return sum(p.stat().st_blocks * 512 for p in self.path.parent.iterdir())
+
+        peak = allocated()
+        self.assertGreater(peak, 1024**2)
+        self.assertEqual(ledger.pressure(90), "paused")
+        ledger.db.close()
+        ledger = self.open()
+        self.assertEqual(ledger.pressure(75), "paused")
+        self.now += 6 * DAY
+        for _ in range(20):
+            ledger.clean()
+        self.assertLess(allocated(), peak // 2)
+        self.assertEqual(ledger.pressure(90 * allocated() / peak), "ok")
+        self.assertEqual(ledger.drain(self.now), {"pending": 2, "oldest_pending_ns": 100 * DAY})
+        ledger.reserve([survivor])
+        self.assertEqual(len(ledger.pending("timeline")), 1)
+        self.assertFalse(ledger.pending("raw"))
+        self.assertEqual(ledger.db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+    def test_expiry_and_drain_skip_delivered_history(self):
+        ledger = self.open()
+        with ledger.db:
+            ledger.db.executemany("INSERT INTO observations VALUES(?,?,?,?,NULL,NULL,0)",
+                                  ((i.to_bytes(32, "big"), bytes(32), self.now - 4 * DAY, self.now)
+                                   for i in range(10000)))
+        ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # A full historical scan needs well over 10,000 VM instructions.
+        ledger.db.set_progress_handler(lambda: 1, 10000)
+        try:
+            ledger.clean()
+            self.assertEqual(ledger.drain(self.now)["pending"], 0)
+        finally:
+            ledger.db.set_progress_handler(None, 0)
+
+    def test_upgrade_requires_idle_valid_ledger_and_scratch_space(self):
+        with self.assertRaises(FileNotFoundError):
+            upgrade(self.path)
+        ledger = self.open()
+        ledger.reserve([self.row("pending")])
+        ledger.pressure(90)
+        before = ledger.pending("timeline")
+        ledger.db.executescript("PRAGMA auto_vacuum=NONE; VACUUM;")
+        ledger.db.close()
+        with redirect_stderr(io.StringIO()) as warning:
+            ledger = self.open()
+        self.assertIn("offline ledger upgrade", warning.getvalue())
+        self.assertFalse(ledger.incremental)
+        with self.assertRaises(sqlite3.OperationalError):
+            upgrade(self.path)
+        ledger.db.close()
+        with patch("ops.upgrade_ledger.shutil.disk_usage") as usage:
+            usage.return_value.free = 1
+            with self.assertRaisesRegex(ValueError, "scratch space"):
+                upgrade(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA auto_vacuum").fetchone(), (0,))
+        upgrade(self.path)
+        self.assertIn("already", upgrade(self.path))
+        ledger = self.open()
+        self.assertTrue(ledger.incremental)
+        self.assertEqual(ledger.pending("timeline"), before)
+        self.assertEqual(ledger.pressure(75), "paused")
+        self.assertEqual(ledger.drain(self.now)["oldest_pending_ns"], self.now)
