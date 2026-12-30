@@ -45,6 +45,8 @@ Start Core and intake with `python3 scripts/bootstrap.py`. It reads exported set
 
 Expose only the approved HTTPS intake route for `POST /v1/logs` and the authenticated MCP route. Keep health, drain, Core, writer and Collector private. The optional MCP gateway binds a fixed loopback port 18080. Keep it off where another gateway already owns that port.
 
+Bootstrap provisions independent named Core admin tokens for the writer, MCP read proxy and rollup workers. This enables separate revocation. Each credential still has full power over this dedicated Core instance. On upgrade, rerun bootstrap with the correct host settings before recreating the enrolled rollup services. Confirm that workers mount only `rollup-token`. Keep the bootstrap owner's `influx-token` and `offline-admin.json` out of those containers. If a named credential has been revoked, confirm its status and installation, remove its stale local copy from service, rerun bootstrap, recreate affected containers and refresh the private credential backup. Never substitute the root credential.
+
 ## Ledger capacity and upgrades
 
 Size the cap for the measured **aggregate** arrival rate, seven days of identities and digests, index overhead, delayed payloads, the WAL and concurrent Core growth. A missed timeline delivery can keep its digest and cutoff for 14 days after acceptance. The default per-producer burst limit of 6,000 records per minute sustained for seven days would exceed 3.8 GB for the two 32-byte hashes alone. It is unsafe to assume that rate fits the 2 GiB pilot. Include cleanup and catch-up writes in the spare space. Measure allocated bytes with `du -B1 "$LIGHTHOUSE_STATE_ROOT/intake"` at baseline, during representative replay, after an outage and after expiry. Reduce `LIGHTHOUSE_RECORDS_PER_MINUTE` or expand storage before enrolling a producer if combined projected use reaches 70%.
@@ -109,6 +111,6 @@ sqlite3 -readonly /path/to/new-recovery/rollups/lighthouse-staging.sqlite \
   'PRAGMA integrity_check; SELECT key, ns FROM progress ORDER BY key;'
 ```
 
-Stop on missing or inconsistent state. Linux restore as root adjusts Core ownership only. Give the restored `rollups` directory and its contents to `LIGHTHOUSE_ROLLUP_UID:LIGHTHOUSE_ROLLUP_GID` and verify the worker can create its lock, update SQLite and read its own checkout’s `influx-token`. Confirm the host overlay and rollup bind both use the recovered paths before starting services.
+Stop on missing or inconsistent state. Linux restore as root adjusts Core ownership only. Give the restored `rollups` directory and its contents to `LIGHTHOUSE_ROLLUP_UID:LIGHTHOUSE_ROLLUP_GID` and verify the worker can create its lock, update SQLite and read its own checkout’s `rollup-token`. Confirm the host overlay and rollup bind both use the recovered paths before starting services.
 
 To rehearse without either host, run `python3 -m ops.restore_check`. This uses a disposable on-disk Core, writes a production-shaped daily result and an expired hourly control, rotates three recovery points, then starts Core on the restored files and queries both tiers. It verifies the definition, observed/affected counts and partial coverage. Live recovery also needs the separately escrowed secrets and access configuration.

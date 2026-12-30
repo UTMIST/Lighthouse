@@ -15,12 +15,12 @@ x-rollup: &rollup
       max-file: "3"
   environment: &rollup-env
     PYTHONDONTWRITEBYTECODE: "1"
-    INFLUX_TOKEN_FILE: /run/secrets/influx-token
+    INFLUX_TOKEN_FILE: /run/secrets/rollup-token
     ROLLUP_SINCE_UTC: ${ROLLUP_SINCE_UTC:-}
+  secrets: [rollup-token]
   volumes:
     - ./rollups:/app/rollups:ro
     - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/state
-    - ./.lighthouse/secrets/influx-token:/run/secrets/influx-token:ro
   depends_on:
     - influxdb
     - intake
@@ -43,5 +43,8 @@ services:
     volumes:
       - ./rollups:/app/rollups:ro
       - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/state
-      - ./.lighthouse/secrets/influx-token:/run/secrets/influx-token:ro
       - ${LIGHTHOUSE_ARCHIVE_DIR:-./.lighthouse/archives}:/archive
+
+secrets:
+  rollup-token:
+    file: ./.lighthouse/secrets/rollup-token

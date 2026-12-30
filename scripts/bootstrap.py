@@ -77,6 +77,20 @@ def credential_check(token_name):
             "catalog or the token revocation before provisioning a replacement.") from None
 
 
+def provision_service_tokens(admin):
+    seen = {admin}
+    for name in ("collector-token", "mcp-token", "rollup-token"):
+        if not (SECRETS / name).exists():
+            response = request("/api/v3/configure/token/named_admin", admin,
+                               {"token_name": "lighthouse-" + name})
+            save(name, response["token"], mounted=True)
+        token = load(name)
+        if not token or token in seen:
+            raise RuntimeError(f"{name} must be a separate named Core credential")
+        seen.add(token)
+        credential_check(name)
+
+
 def bootstrap():
     if not (SECRETS / "offline-admin.json").exists():
         if (SECRETS / "influx-token").exists():
@@ -107,12 +121,7 @@ def bootstrap():
                 raise
             time.sleep(1)
 
-    for name in ("collector-token", "mcp-token"):
-        if not (SECRETS / name).exists():
-            response = request("/api/v3/configure/token/named_admin", token,
-                               {"token_name": "lighthouse-" + name})
-            save(name, response["token"], mounted=True)
-        credential_check(name)
+    provision_service_tokens(token)
 
     for tier, retention in TIERS.items():
         db = "lighthouse_" + tier
