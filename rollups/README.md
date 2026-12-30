@@ -82,12 +82,14 @@ docker compose -f compose.yaml -f compose.rollups.yaml run --rm rollup-productio
 python3 -m rollups verify .lighthouse/archives/2026-12
 ```
 
-For automatic monthly export, mount the club-owned destination outside TT and NVIDIA on the host. Set `LIGHTHOUSE_ARCHIVE_DIR` to that mount and `ROLLUP_ARCHIVE_OUTPUT=/archive` before starting the production service. Run the verifier against an independent read of the off-site directory. The default local bind `.lighthouse/archives` is for rehearsals. Use `LIGHTHOUSE_ROLLUP_STATE` to place the per-stream SQLite cursors on TT’s dedicated filesystem. Back up those cursors (local default `.lighthouse/rollups`), the tier databases and the frozen definition files in the same recovery point. Preserve all month directories indefinitely.
+For automatic monthly export, mount the club-owned destination outside TT and NVIDIA on the host. Set `LIGHTHOUSE_ARCHIVE_DIR` to that mount and `ROLLUP_ARCHIVE_OUTPUT=/archive` before starting the production service. Verify the remote filesystem and **provision an empty regular file named `.lighthouse-archive` on that remote volume** before enabling or upgrading the worker. Keep the underlying local mountpoint empty. The automatic worker requires both settings and checks the marker before and after copying. The default local bind `.lighthouse/archives` remains available for manual rehearsals.
+
+Only one background export runs per worker. Corrections continue while it copies. A missing marker or a failed verification leaves that month pending for retry. Monitor `monthly archive failed`, check the last completed month and run the verifier against an independent read of the off-site directory. A marker helps detect an absent mount. Only independent verification confirms the copy reached club storage. Recheck older months exported before this safeguard and use the manual command above to fill any gaps. Use `LIGHTHOUSE_ROLLUP_STATE` to place the per-stream SQLite cursors on TT’s dedicated filesystem. Back up those cursors (local default `.lighthouse/rollups`), the tier databases and the frozen definition files in the same recovery point. Preserve all month directories indefinitely.
 
 ## Tests
 
 ```sh
-python3 -m unittest rollups.test_rollups
+python3 -m unittest rollups.test_rollups rollups.test_archive_recovery
 python3 -m rollups.retention_check
 ```
 

@@ -40,6 +40,7 @@ services:
       <<: *rollup-env
       ROLLUP_STREAM: production
       ROLLUP_ARCHIVE_DIR: ${ROLLUP_ARCHIVE_OUTPUT:-}
+      ROLLUP_ARCHIVE_CONFIGURED: ${LIGHTHOUSE_ARCHIVE_DIR:+yes}
     volumes:
       - ./rollups:/app/rollups:ro
       - ${LIGHTHOUSE_ROLLUP_STATE:-./.lighthouse/rollups}:/state

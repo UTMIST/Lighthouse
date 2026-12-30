@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -13,6 +14,38 @@ from .worker import STREAM_TRAFFIC, Worker, state_db
 
 def emit(value):
     print(json.dumps(value, sort_keys=True), flush=True)
+
+
+def export_pending(store, directory, destination, now):
+    """Keep network filesystem I/O outside the rollup lock and correction loop."""
+    name = store.prefix + "-production"
+    try:
+        if os.getenv("ROLLUP_ARCHIVE_CONFIGURED") != "yes" or destination != "/archive":
+            raise ValueError("automatic archive requires an explicit host mount at /archive")
+        while True:
+            with state_db(directory, name) as db:
+                state = Worker(store, db, "production", "live").checkpoint
+                enrolled = state["first_hour"]
+                cursor = state.get("next_archive", enrolled)
+                month = iso(cursor)[:7]
+                end = archive.midnight(archive.dates(month)[1])
+                if end > state["next_day"]:
+                    return
+            marker = Path(destination) / ".lighthouse-archive"
+            if marker.is_symlink() or not marker.is_file():
+                raise ValueError("off-site archive marker missing")
+            emit(archive.create(store, destination, month, enrolled, now))
+            if not marker.is_file() or marker.is_symlink():
+                raise ValueError("off-site archive marker disappeared")
+            with state_db(directory, name) as db:
+                worker = Worker(store, db, "production", "live")
+                if (worker.checkpoint["first_hour"] != enrolled or
+                        worker.checkpoint.get("next_archive", enrolled) != cursor or
+                        worker.checkpoint["next_day"] < end):
+                    raise ValueError("archive checkpoint changed during export")
+                worker.save(next_archive=end)
+    except Exception as exc:
+        print(f"monthly archive failed: {exc}", file=sys.stderr, flush=True)
 
 
 def main():
@@ -43,28 +76,23 @@ def main():
         raise ValueError("interval must be positive")
     if getattr(args, "as_of", None) is not None and store.prefix == "lighthouse":
         raise ValueError("fixed clocks require disposable databases under a separate prefix")
+    exporter = None
     while True:
         try:
             with state_db(directory, store.prefix + "-" + environment) as db:
                 worker = Worker(store, db, environment, traffic)
                 now = time.time_ns() if getattr(args, "as_of", None) is None else args.as_of
-                if args.command == "archive":
-                    if not worker.daily or "first_hour" not in worker.checkpoint:
-                        raise ValueError("archive requires an enrolled production stream")
-                    emit(archive.create(store, args.destination, args.month, worker.checkpoint["first_hour"], now))
-                    return
-                emit(worker.tick(now, since))
-                destination = os.getenv("ROLLUP_ARCHIVE_DIR")
-                if worker.daily and destination and args.command == "serve":
-                    enrolled = worker.checkpoint["first_hour"]
-                    cursor = worker.checkpoint.get("next_archive", enrolled)
-                    month = iso(cursor)[:7]
-                    end = archive.midnight(archive.dates(month)[1])
-                    while end <= worker.checkpoint["next_day"]:
-                        emit(archive.create(store, destination, month, enrolled, now))
-                        worker.save(next_archive=end)
-                        month = iso(end)[:7]
-                        end = archive.midnight(archive.dates(month)[1])
+                if args.command != "archive":
+                    emit(worker.tick(now, since))
+            if args.command == "archive":
+                if not worker.daily or "first_hour" not in worker.checkpoint:
+                    raise ValueError("archive requires an enrolled production stream")
+                emit(archive.create(store, args.destination, args.month, worker.checkpoint["first_hour"], now))
+                return
+            destination = os.getenv("ROLLUP_ARCHIVE_DIR")
+            if worker.daily and destination and args.command == "serve" and (not exporter or not exporter.is_alive()):
+                exporter = threading.Thread(target=export_pending, args=(store, directory, destination, now), daemon=True)
+                exporter.start()
         except Exception as exc:
             if args.command != "serve":
                 raise
