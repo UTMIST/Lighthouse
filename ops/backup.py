@@ -10,6 +10,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -20,6 +22,11 @@ PARTS = ("core", "intake", "rollups", "definitions")
 MAGIC = "LIGHTHOUSE-SHA256.json"
 BACKUP_NAME = re.compile(r"lighthouse-\d{4}-\d{2}-\d{2}\.tar\Z")
 CHUNK = 1024 * 1024
+STREAMS = ("pilot", "staging", "production")
+HOUR = 3600 * 10**9
+DAY = 24 * HOUR
+STREAM_TIMEOUT = 600
+SERVICE_TIMEOUT = 75
 
 
 class DigestReader:
@@ -64,6 +71,43 @@ def require_files(hashes):
     required = ("core/lighthouse/", "intake/", "definitions/")
     if any(not any(k.startswith(p) for k in hashes) for p in required):
         raise ValueError("snapshot lacks the Core node, intake ledger or metric definitions")
+
+
+def check_cursor(path, stream, scratch):
+    """Check the cold per-stream checkpoint in the candidate before rotating."""
+    if stream not in STREAMS:
+        raise ValueError("unknown enrollment")
+    name = f"rollups/lighthouse-{stream}.sqlite"
+    with tarfile.open(path, "r:") as archive:
+        names = set(archive.getnames())
+        if not {"intake/intake.sqlite3", "definitions/misty.voice_loss.v1.txt"} <= names:
+            raise ValueError("missing intake ledger or metric definition")
+        if name not in names:
+            raise ValueError(f"missing {stream} cursor")
+        if any(n.startswith(name + "-") for n in names):
+            raise ValueError("unexpected SQLite journal in cold cursor snapshot")
+        size = archive.getmember(name).size
+        if not 0 < size <= min(CHUNK, scratch):
+            raise ValueError("invalid cursor size or insufficient verification space")
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            cursor = Path(tmp) / "cursor.sqlite"
+            with archive.extractfile(name) as source:
+                cursor.write_bytes(source.read())
+            try:
+                db = sqlite3.connect(cursor.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+                try:
+                    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                        raise ValueError("cursor integrity check failed")
+                    state = dict(db.execute("SELECT key,ns FROM progress"))
+                finally:
+                    db.close()
+            except sqlite3.Error as exc:
+                raise ValueError("unreadable enrollment cursor") from exc
+    first, hour, day = (state.get(k) for k in ("first_hour", "next_hour", "next_day"))
+    if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
+            first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
+        raise ValueError("inconsistent enrollment cursor")
+    return {"first_hour": first, "next_hour": hour, "next_day": day}
 
 
 def inspect(path, output=None):
@@ -117,7 +161,7 @@ def fsync_directory(path):
         os.close(fd)
 
 
-def receive(directory, budget, source, day):
+def receive(directory, budget, source, day, stream):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with exclusive(directory / ".lighthouse-backup.lock"):
         # A candidate belongs to this one receiver. A crash may leave it behind.
@@ -138,6 +182,7 @@ def receive(directory, budget, source, day):
                 raise
         try:
             count = inspect(candidate)
+            progress = check_cursor(candidate, stream, available)
             final = directory / ("lighthouse-" + day + ".tar")
             candidate.replace(final)
             fsync_directory(directory)
@@ -147,7 +192,8 @@ def receive(directory, budget, source, day):
         for old in points[:-2]:
             old.unlink()
         fsync_directory(directory)
-        return {"latest": final.name, "verified_files": count, "bytes": final.stat().st_size}
+        return {"latest": final.name, "verified_files": count, "bytes": final.stat().st_size,
+                "stream": stream, "progress": progress}
 
 
 def restore(archive, destination):
@@ -176,7 +222,8 @@ def snapshot():
     state = ROOT / ".lighthouse"
     state.mkdir(mode=0o700, exist_ok=True)
     with exclusive(state / ".backup.lock"):
-        names = subprocess.check_output([*compose, "ps", "--services", "--status", "running"], text=True).split()
+        names = subprocess.check_output([*compose, "ps", "--services", "--status", "running"],
+                                        text=True, timeout=30).split()
         order = ("rollup-production", "rollup-staging", "rollup-pilot", "intake", "collector", "influx-writer", "influxdb")
         running = [s for s in order if s in names]
         if "influxdb" not in running:
@@ -185,13 +232,19 @@ def snapshot():
         try:
             for service in running:
                 stopped.append(service)
-                subprocess.run([*compose, "stop", "-t", "45", service], check=True, stdout=sys.stderr)
-            subprocess.run([*compose, "run", "--rm", "-T", "--no-deps", "backup-stream"], check=True)
+                subprocess.run([*compose, "stop", "-t", "45", service], check=True, stdout=sys.stderr,
+                               timeout=SERVICE_TIMEOUT)
+            subprocess.run([*compose, "run", "--rm", "-T", "--no-deps", "backup-stream"],
+                           check=True, timeout=STREAM_TIMEOUT)
         finally:
             failed = []
             for service in reversed(stopped):
-                result = subprocess.run([*compose, "start", service], stdout=sys.stderr)
-                if result.returncode:
+                try:
+                    result = subprocess.run([*compose, "start", service], stdout=sys.stderr,
+                                            timeout=SERVICE_TIMEOUT)
+                    if result.returncode:
+                        failed.append(service)
+                except (OSError, subprocess.TimeoutExpired):
                     failed.append(service)
             if failed:
                 raise RuntimeError("restart required for: " + ", ".join(failed))
@@ -205,6 +258,7 @@ def main():
     dest = actions.add_parser("receive", help="run on the budgeted local NVIDIA filesystem")
     dest.add_argument("directory", type=Path)
     dest.add_argument("--budget-bytes", type=int, required=True)
+    dest.add_argument("--stream", choices=STREAMS, required=True, help="required enrolled rollup cursor")
     verify = actions.add_parser("verify")
     verify.add_argument("archive", type=Path)
     recover = actions.add_parser("restore")
@@ -213,12 +267,16 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "source":
+        # A broken SSH session must still reach the local restart loop.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         snapshot()
     elif args.action == "stream":
+        # Terminate a blocked tar writer even if the Docker client disappears.
+        signal.alarm(STREAM_TIMEOUT - 30)
         stream(Path("/snapshot"), sys.stdout.buffer)
     elif args.action == "receive":
         print(json.dumps(receive(args.directory, args.budget_bytes, sys.stdin.buffer,
-                                 datetime.now(timezone.utc).date().isoformat())))
+                                 datetime.now(timezone.utc).date().isoformat(), args.stream)))
     elif args.action == "verify":
         print(json.dumps({"verified_files": inspect(args.archive)}))
     else:

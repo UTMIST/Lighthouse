@@ -67,7 +67,9 @@ Check each command before continuing. The upgrader requires exclusive access, ch
 
 Use a separate staging SSH target and forced command pointing at the staging checkout, a distinct service and timer with its own schedule, and a dedicated receiver directory and budget. The pilot example below requires those substitutions. Recovery filenames use only the UTC day. Sharing the receiver would overwrite or rotate another installation’s backups.
 
-`ops/backup-source` starts in its own checkout and sources `.lighthouse/host.env` in the fresh SSH shell **only if the file exists**. Verify it is present and correct before scheduling. The snapshot lock serializes backup sources only. Keep maintenance, manual ticks, producer add/rotate/revoke and other Compose operations out of the entire cold backup window, including restarts and catch-up runs.
+`ops/backup-source` requires `.lighthouse/host.env` in its own checkout and checks that the primary mount exists before stopping services. Verify all paths and the Compose project before scheduling. The snapshot lock serializes backup sources only. Keep maintenance, manual ticks, producer add/rotate/revoke and other Compose operations out of the entire cold backup window, including restarts and catch-up runs.
+
+**Update existing receiver jobs** to pass `--stream pilot`, `--stream staging` or `--stream production` for the enrolled installation. Complete the first worker tick before scheduling. The receiver checks for the expected ledger, metric definition and cold SQLite cursor, verifies its integrity and checks that the UTC checkpoints are aligned and ordered. Reserve up to an additional MiB for cursor verification alongside the three copies. Missing, corrupt or inconsistent cursors fail rotation. Compare the logged checkpoints against enrollment and recent worker output to catch stale mounts.
 
 Run the receiver in a private checkout on NVIDIA. A dedicated SSH identity can invoke the fixed `ops/backup-source` command on TT. Restrict that identity in TT's authorized_keys to the absolute backup-source command with the OpenSSH `restrict` option. Pin the TT host key and use an NVIDIA-local SSH alias `lighthouse-tt-backup` for its address and backup identity. A scheduled run needs noninteractive access to Docker on TT and write access to the recovery directory on NVIDIA.
 
@@ -83,7 +85,8 @@ Type=oneshot
 WorkingDirectory=%h/lighthouse-pilot
 UMask=0077
 ExecStartPre=/usr/bin/mountpoint -q /srv/lighthouse-backups
-ExecStart=/bin/bash -o pipefail -c '/usr/bin/ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes lighthouse-tt-backup "./lighthouse-pilot/ops/backup-source" | /usr/bin/python3 ops/backup.py receive /srv/lighthouse-backups/recovery --budget-bytes 8589934592'
+TimeoutStartSec=35min
+ExecStart=/bin/bash -o pipefail -c '/usr/bin/ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 lighthouse-tt-backup "./lighthouse-pilot/ops/backup-source" | /usr/bin/python3 ops/backup.py receive /srv/lighthouse-backups/recovery --budget-bytes 8589934592 --stream pilot'
 ```
 
 ```ini
@@ -102,9 +105,11 @@ WantedBy=timers.target
 
 After a manual successful run, inspect the verified file count and bytes in the service journal and the newest archive’s modification time. Enable the timer with `systemctl --user enable --now lighthouse-backup.timer`. Schedule the cold-backup window to avoid planned research and producer bursts. The snapshot includes sensitive operational records; keep its directory private.
 
+The source allows 75 seconds for each Compose stop or restart and ten minutes for streaming. The producer of the tar file has a separate 570-second alarm. A transfer timeout invokes the local restart loop, which attempts every previously stopped service even if another restart times out. Measure a full transfer under load before scheduling. Monitor availability independently from the receiver. After a timeout, hard kill or host failure, check the actual services on TT, ensure the stream has exited, start any missing services in reverse stop order and verify replay and the worker cursor. Check the timer’s last success and the reported transfer error before retrying.
+
 ### Verify the restored staging cursor
 
-Before resuming an enrolled staging worker, check the restored tree for `rollups/lighthouse-staging.sqlite`. Backup verification permits an empty rollup directory. Open the restored cursor read-only and compare `first_hour` and `next_hour` with the expected enrollment and last checkpoint.
+Before resuming an enrolled staging worker, check the restored tree for `rollups/lighthouse-staging.sqlite`. Standalone archive verification and restoration still accept older snapshots without this check. Open the restored cursor read-only and compare `first_hour` and `next_hour` with the expected enrollment and last checkpoint.
 
 ```sh
 sqlite3 -readonly /path/to/new-recovery/rollups/lighthouse-staging.sqlite \

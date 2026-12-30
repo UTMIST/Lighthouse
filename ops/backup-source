@@ -2,9 +2,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 # Host-scoped storage settings, provisioned by the Lighthouse operator.
-if [ -f .lighthouse/host.env ]; then
-    set -a
-    . ./.lighthouse/host.env
-    set +a
-fi
+set -a
+. ./.lighthouse/host.env
+set +a
+: "${COMPOSE_PROJECT_NAME:?}" "${LIGHTHOUSE_HOST_FILE:?}" "${LIGHTHOUSE_STATE_ROOT:?}" "${LIGHTHOUSE_ROLLUP_STATE:?}"
+mountpoint -q "$LIGHTHOUSE_STATE_ROOT"
 exec python3 ops/backup.py source

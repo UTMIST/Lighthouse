@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .backup import PARTS, receive, restore, stream
+from rollups.worker import state_db
 
 IMAGE = "influxdb:3.12.3-core"
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,9 @@ def run():
         ledger.close()
         cutoff = datetime.now(timezone.utc) - timedelta(days=45)
         ns = int(cutoff.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 10**9
+        with state_db(src / "rollups", "lighthouse-production") as db:
+            db.executemany("INSERT INTO progress VALUES(?,?)",
+                           [("first_hour", ns), ("next_hour", ns + 86400 * 10**9), ("next_day", ns + 86400 * 10**9)])
         with core(src / "core", admin, token) as request:
             for tier, retention in (("hourly", "30d"), ("daily", None)):
                 payload = {"db": "lighthouse_" + tier}
@@ -81,7 +85,7 @@ def run():
             with tempfile.TemporaryFile() as wire:
                 stream(src, wire)
                 wire.seek(0)
-                recovery = receive(dest, 64 * 1024**2, wire, day)
+                recovery = receive(dest, 64 * 1024**2, wire, day, "production")
         if len(list(dest.glob("*.tar"))) != 2:
             raise RuntimeError("rotation did not keep the latest two recovery points")
         restored = tmp / "isolated"
