@@ -57,11 +57,13 @@ class Influx:
             raise ValueError("invalid database prefix")
         self.token = Path(os.getenv("INFLUX_TOKEN_FILE", "/run/secrets/influx-token")).read_text().strip()
 
-    def request(self, path, payload, content_type):
+    def request(self, path, payload, content_type, expected=200):
         request = Request(self.url + path, data=payload,
                           headers={"Authorization": "Bearer " + self.token, "Content-Type": content_type})
         try:
             with urlopen(request, timeout=90) as response:
+                if response.status != expected:
+                    raise RuntimeError(f"unexpected Core HTTP status {response.status}")
                 return response.read()
         except HTTPError as error:
             reason = error.read(1200).decode(errors="replace")
@@ -81,7 +83,8 @@ class Influx:
 
     def write(self, tier, points):
         params = urlencode({"db": f"{self.prefix}_{tier}", "precision": "nanosecond", "accept_partial": "false"})
-        self.request("/api/v3/write_lp?" + params, "\n".join(line(p) for p in points).encode(), "text/plain; charset=utf-8")
+        self.request("/api/v3/write_lp?" + params, "\n".join(line(p) for p in points).encode(),
+                     "text/plain; charset=utf-8", expected=204)
 
     def drained_through(self, through_ns):
         url = self.intake + "/internal/drain?" + urlencode({"through_ns": through_ns})
@@ -98,16 +101,15 @@ class Influx:
 
     def timeline(self, start, end, scope):
         cols = self.columns("timeline", "logs")
-        if not cols:
-            return
-        needed = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns", "event_name"}
+        # Bootstrap pre-creates this schema, even before the first receipt.
+        # An unavailable column is different from a nullable field on one event.
+        needed = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
+                  "event_name", "support_ref", "trace_id", "deployment", "dropped_before"}
         if needed - cols:
             raise RuntimeError("unexpected timeline schema, missing " + str(sorted(needed - cols)))
-        fields = cols & (needed | {"support_ref", "trace_id", "deployment", "dropped_before"})
         events = ",".join(string(name) for name in sorted(INTERESTING))
-        select = "SELECT " + ",".join(f'"{field}"' for field in sorted(fields)) + " FROM logs WHERE "
-        select += scope + " AND (event_name IN (" + events + ")"
-        select += " OR dropped_before > 0)" if "dropped_before" in cols else ")"
+        select = "SELECT " + ",".join(f'"{field}"' for field in sorted(needed)) + " FROM logs WHERE "
+        select += scope + " AND (event_name IN (" + events + ") OR dropped_before > 0)"
         while start < end:
             stop = min(start + DAY, end)
             base = f"{select} AND time >= {string(iso(start))} AND time < {string(iso(stop))}"

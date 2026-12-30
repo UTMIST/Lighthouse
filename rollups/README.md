@@ -39,6 +39,13 @@ To disable staging, stop the producer’s export, revoke its token with `python3
 
 ## How the counts work
 
+Bootstrap creates the timeline table and all columns used for correlation and gap detection.
+If any are unavailable the tick fails before publishing counts or advancing the cursor.
+Restore the schema **and its data** before resuming. Recreating an empty table after data
+loss cannot establish coverage. A successful query on an initialized, quiet stream can
+return zero observations. Coverage still requires independent evidence. The worker
+advances past writes only on the pinned Core write API's HTTP 204 response.
+
 The frozen definition is in [misty.voice_loss.v1.txt](definitions/misty.voice_loss.v1.txt). A recording counts once per distinct support reference, belongs to its earliest capture start, and uses that start's deployment. A later observation with only a trace ID may be joined when that trace maps to exactly one recording by that start hour’s inclusive correction deadline. A reference first accepted after the deadline can neither establish nor invalidate the join, even when the first rollup runs late. A successful drain resolves the capture outcome. A positive voice-loss observation takes precedence. The worker can report an observed recording even if saving or posting the link was never observed.
 
 Hourly totals and deployment rows reside in `lighthouse_hourly.workload_hours`. One revision contains all breakdowns for that hour. The writer checks the full revision digest and submits changed revisions with partial writes disabled. A host-local per-stream lock serializes retries. A changed deployment can disappear from a later revision. Select the latest revision **across the full stream and hour** before reading deployments:

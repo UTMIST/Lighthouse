@@ -8,7 +8,7 @@ from unittest.mock import patch
 from rollups import archive
 from rollups.__main__ import main
 from rollups.metric import CORRECTION, DAY, HOUR, TIMELINE, Cohorts, iso, timestamp
-from rollups.store import Point
+from rollups.store import Influx, Point
 from rollups.worker import Worker, latest_revisions, state_db, total_row
 
 
@@ -75,6 +75,58 @@ class RollupTest(unittest.TestCase):
         scope = f"producer='misty' AND environment='{stream}' AND traffic='{traffic}'"
         rows = self.store.read_hours(hour, hour + HOUR, scope)
         return total_row(latest_revisions(rows)[hour])
+
+    def test_missing_timeline_cannot_replace_provisional_loss_or_advance_cursor(self):
+        for stream, traffic in (("production", "live"), ("staging", "synthetic")):
+            tags = dict(producer="misty", environment=stream, traffic=traffic)
+            self.store.events = [event("incident", "capture.started", self.hour, **tags),
+                                 event("incident", "capture.voice_lost", self.hour + 1, **tags)]
+            proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)
+            self.store.write("hourly", [Point("coverage_hours", tags, proof, self.hour)])
+            self.tick(self.deadline - 1, stream)
+            prior = self.latest(self.hour, stream)
+            self.assertEqual((prior["observed"], prior["affected"], prior["final"]), (1, 1, False))
+            with state_db(self.temp.name, stream) as db:
+                before = dict(db.execute("SELECT * FROM progress"))
+            reader = Influx.__new__(Influx)
+            for columns in (set(), {"time", "event_id", "producer", "environment", "traffic",
+                                    "accepted_ns", "event_name"}):
+                with patch.object(reader, "columns", return_value=columns), \
+                     patch.object(self.store, "timeline", reader.timeline), \
+                     self.assertRaisesRegex(RuntimeError, "timeline schema"):
+                    self.tick(self.deadline, stream)
+                self.assertEqual(prior, self.latest(self.hour, stream))
+                self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+                with state_db(self.temp.name, stream) as db:
+                    self.assertEqual(before, dict(db.execute("SELECT * FROM progress")))
+        self.tick(self.deadline, "staging")
+        self.assertEqual(self.latest(self.hour, "staging")["affected"], 1)
+
+    def test_write_requires_the_core_no_content_acknowledgement(self):
+        store = Influx.__new__(Influx)
+        store.url, store.token, store.prefix = "http://localhost", "fake", "sample"
+        point = Point("workload_hours", {"producer": "misty"}, {"observed": 1}, self.hour)
+        with patch("rollups.store.urlopen") as send:
+            response = send.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"error":"unavailable"}'
+            with self.assertRaisesRegex(RuntimeError, "Core HTTP"):
+                store.write("hourly", [point])
+            response.status = 204
+            response.read.return_value = b""
+            store.write("hourly", [point])
+
+    def test_empty_initialized_timeline_is_a_valid_result(self):
+        reader = Influx.__new__(Influx)
+        columns = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
+                   "event_name", "support_ref", "trace_id", "deployment", "dropped_before"}
+        with patch.object(reader, "columns", return_value=columns), \
+             patch.object(reader, "query", return_value=[]) as query, \
+             patch.object(self.store, "timeline", reader.timeline):
+            self.tick(self.deadline)
+            self.assertTrue(query.called)
+        self.assertEqual(self.latest(self.hour)["observed"], 0)
+        self.assertFalse(self.latest(self.hour)["coverage_complete"])
 
     def test_only_explicit_stream_pairs_are_enrolled(self):
         with state_db(self.temp.name, "invalid") as state:
