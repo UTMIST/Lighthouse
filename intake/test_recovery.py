@@ -66,7 +66,7 @@ class Recovery(unittest.TestCase):
     def test_expiry_and_drain_skip_delivered_history(self):
         ledger = self.open()
         with ledger.db:
-            ledger.db.executemany("INSERT INTO observations VALUES(?,?,?,?,NULL,NULL,0)",
+            ledger.db.executemany("INSERT INTO observations(identity,digest,source_ns,accepted_ns) VALUES(?,?,?,?)",
                                   ((i.to_bytes(32, "big"), bytes(32), self.now - 4 * DAY, self.now)
                                    for i in range(10000)))
         ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -77,6 +77,24 @@ class Recovery(unittest.TestCase):
             self.assertEqual(ledger.drain(self.now)["pending"], 0)
         finally:
             ledger.db.set_progress_handler(None, 0)
+
+    def test_rollback_preserves_outbox_allows_old_insert_and_reopens(self):
+        ledger = self.open()
+        ledger.reserve([self.row("pending")])
+        ledger.pressure(90)
+        before = ledger.db.execute("SELECT * FROM observations").fetchone()
+        ledger.db.close()
+        upgrade(self.path, legacy_columns=True)
+        self.assertIn("already", upgrade(self.path, legacy_columns=True))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.assertEqual(db.execute("SELECT * FROM observations").fetchone(), before[:7])
+            db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,0)",
+                       (bytes(32), bytes(32), self.now, self.now, None, None))
+        ledger = self.open()
+        self.assertEqual(ledger.pressure(75), "paused")
+        self.assertEqual(ledger.pending("timeline")[0][0], before[0])
+        self.assertEqual(ledger.db.execute("SELECT COUNT(*) FROM observations WHERE timeline_required IS NULL")
+                         .fetchone(), (2,))
 
     def test_upgrade_requires_idle_valid_ledger_and_scratch_space(self):
         with self.assertRaises(FileNotFoundError):

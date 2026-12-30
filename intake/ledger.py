@@ -7,7 +7,8 @@ import sys
 import threading
 import time
 
-from events import BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_eligible
+from events import (BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_NAMES,
+                    TIMELINE_WINDOW, timeline_eligible)
 
 # Bound writes in each cleanup transaction. Keep enough headroom for the
 # checkpoint and page moves even while admission is paused.
@@ -30,7 +31,8 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS observations (
                 identity BLOB PRIMARY KEY, digest BLOB NOT NULL,
                 source_ns INTEGER NOT NULL, accepted_ns INTEGER NOT NULL,
-                raw TEXT, timeline TEXT, missed INTEGER NOT NULL DEFAULT 0
+                raw TEXT, timeline TEXT, missed INTEGER NOT NULL DEFAULT 0,
+                timeline_required INTEGER
             );
             CREATE INDEX IF NOT EXISTS source_age ON observations(source_ns);
             CREATE INDEX IF NOT EXISTS pending_raw ON observations(accepted_ns) WHERE raw IS NOT NULL;
@@ -41,6 +43,8 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS pressure (paused INTEGER NOT NULL);
             INSERT INTO pressure SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM pressure);
         """)
+        if "timeline_required" not in {row[1] for row in self.db.execute("PRAGMA table_info(observations)")}:
+            self.db.execute("ALTER TABLE observations ADD COLUMN timeline_required INTEGER")
         self.incremental = self.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         if not self.incremental:
             print("Legacy intake ledger cannot reclaim free pages. Schedule the offline ledger upgrade.",
@@ -57,18 +61,33 @@ class Ledger:
                 digest = hashlib.sha256(wire.encode()).digest()
                 identity = [fields[k] for k in ("producer", "environment", "event_id")]
                 key = hashlib.sha256(json.dumps(identity).encode()).digest()
-                prior = self.db.execute(
-                    "SELECT digest FROM observations WHERE identity=?", (key,)).fetchone()
+                prior = self.db.execute("""
+                    SELECT digest,timeline_required,timeline IS NOT NULL,accepted_ns
+                    FROM observations WHERE identity=?
+                """, (key,)).fetchone()
                 if prior and prior[0] != digest:
                     raise BadInput("event_id conflicts with an earlier observation", 409)
-                if not prior:
+                if prior:
+                    # Pre-upgrade rows lack a tier bit. A surviving outbox, an
+                    # original timeline name or acceptance after raw expiry is
+                    # evidence. The expanded Misty allowlist alone is not.
+                    _, required, pending, accepted = prior
+                    if required is None and (pending or fields["event_name"] in TIMELINE_NAMES or
+                                             stamp <= accepted - RAW_WINDOW):
+                        required = 1
+                        self.db.execute("UPDATE observations SET timeline_required=1 WHERE identity=?", (key,))
+                    if stamp <= now - RAW_WINDOW and required != 1:
+                        raise BadInput("original timeline delivery cannot be confirmed", 422)
+                else:
                     fields = {**fields, "accepted_ns": now}
                     raw = json.dumps(fields) if stamp > now - RAW_WINDOW else None
                     timeline = None
                     if timeline_eligible(fields):
                         timeline = json.dumps({k: v for k, v in fields.items() if k not in RAW_INTS | RAW_TEXT})
-                    self.db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,0)",
-                                    (key, digest, stamp, now, raw, timeline))
+                    self.db.execute("""
+                        INSERT INTO observations(identity,digest,source_ns,accepted_ns,raw,timeline,timeline_required)
+                        VALUES(?,?,?,?,?,?,?)
+                    """, (key, digest, stamp, now, raw, timeline, int(timeline is not None)))
                 keys.append(key)
         return keys
 
@@ -89,16 +108,17 @@ class Ledger:
             window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
             cutoff = self.clock() - window
             # Keep expired in-flight timeline rows pending for clean() to mark missed.
-            self.db.executemany(f"UPDATE observations SET {tier}=NULL WHERE identity=? AND source_ns>?",
-                                ((k, cutoff) for k in keys))
+            assignment = "timeline=NULL,timeline_required=1" if tier == "timeline" else "raw=NULL"
+            self.db.executemany(f"UPDATE observations SET {assignment} "
+                                f"WHERE identity=? AND {tier} IS NOT NULL AND source_ns>?", ((k, cutoff) for k in keys))
 
     def confirm(self, keys, started):
         # A pending query excludes expired rows. No eligible rows by itself
         # cannot distinguish successful delivery from crossing a cutoff.
         # Cleanup can race with export. Conservatively refuse a request that
         # crossed the raw cutoff even when cleanup has already nulled its row.
-        query = ("SELECT count(*) FROM observations WHERE missed=0 AND raw IS NULL AND timeline IS NULL "
-                 "AND source_ns>? AND (source_ns<=? OR source_ns>?) "
+        query = ("SELECT count(*) FROM observations WHERE missed=0 AND timeline IS NULL "
+                 "AND source_ns>? AND ((source_ns<=? AND timeline_required=1) OR (source_ns>? AND raw IS NULL)) "
                  "AND identity IN (" + ",".join("?" for _ in keys) + ")")
         with self.lock:
             now = self.clock()

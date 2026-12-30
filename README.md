@@ -31,6 +31,8 @@ then verify the scoped pilot before enabling staging. Old intake ignores the hea
 
 The seven-day timeline keeps every Misty [recording marker](https://github.com/UTMIST/Misty/blob/860dd08e2860beca9846e36eb5616a2a453cb672/packages/auth/platform_auth/telemetry_contract.json#L215-L255), including failures, uncertain outcomes and delivery acknowledgments. Acknowledgment of one step does not establish that a link or PDF was posted. Misty workflow marks with a positive `dropped_before` also stay on the timeline so that reported gaps can override a coverage attestation after raw expiry. The expanded policy applies to new Misty observations. It leaves the other producers’ retention unchanged. Retries preserve the original tier selection and first acceptance time, so earlier raw-only observations can still be missing from historical timelines.
 
+Once raw data expires, a replay that lacks evidence of original timeline eligibility returns HTTP 422. This includes some previously acknowledged observations on older ledgers. See [ledger upgrade and rollback](ops/README.md#ledger-capacity-and-upgrades) before switching intake versions.
+
 Start the rollup worker with enrollment covering your first fixture's UTC start hour. Otherwise enrollment begins in the current hour. Statistics for a completed hour remain open to corrections until six days after its end. Synthetic traffic stays in its own hourly stream. A shell running inside the operator checkout can initialize a fresh pilot using the preceding hour.
 
 ```sh

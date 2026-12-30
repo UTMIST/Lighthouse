@@ -17,6 +17,8 @@ RAW_INTS = {"elapsed_ms", "attempt", "queue_depth", "severity_number"}
 RAW_TEXT = {"severity_text"}
 SEVERITY = re.compile(r"(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)[234]?\Z")
 TIMELINE_INTS = {"dropped_before"}
+# Frozen original policy. The ledger uses this set as evidence when replaying
+# older rows that predate durable tier selection. Keep later additions separate.
 TIMELINE_NAMES = {
     "start", "end", "record.saved_requested", "record.pdf_requested",
     "capture.started", "capture.stop_requested", "capture.voice_lost", "capture.drained",

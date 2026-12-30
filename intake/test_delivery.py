@@ -129,6 +129,49 @@ class Delivery(unittest.TestCase):
         self.app.ledger.clean()
         self.assertEqual(self.app.ledger.drain(self.now)["pending"], 1)
 
+    def test_expired_raw_only_replay_cannot_inherit_new_timeline_eligibility(self):
+        stamp, fields = self.rows[0]
+        for flag in (None, 0):
+            old = [(stamp, dict(fields, event_name="link.failed", event_id=f"old-{flag}"))]
+            with patch("ledger.timeline_eligible", return_value=False), \
+                    patch("server.send", side_effect=OSError), self.assertRaises(OSError):
+                self.app.deliver(old)
+            if flag is None:
+                with self.app.ledger.db as db:
+                    db.execute("UPDATE observations SET timeline_required=NULL")
+        self.now += 2 * DAY
+        self.app.ledger.clean()
+        self.app.ledger.db.close()
+        self.reopen()
+        for flag in (None, 0):
+            old = (stamp, dict(fields, event_name="link.failed", event_id=f"old-{flag}"))
+            with patch("server.send") as export, self.assertRaises(BadInput) as rejected:
+                self.app.deliver([(self.now, fields), old])
+            self.assertEqual(rejected.exception.code, 422)
+            self.assertFalse(self.app.ledger.pending("timeline"))
+            export.assert_not_called()
+
+    def test_raw_expiry_accepts_only_established_timeline_replays(self):
+        stamp, fields = self.rows[0]
+        later = dict(fields, event_name="link.failed")
+        pending = (stamp, dict(later, event_id="pending"))
+        late = (stamp - 2 * DAY, dict(later, event_id="late"))
+        new = (stamp, dict(later, event_id="new"))
+        with patch("server.send"):
+            self.app.deliver([*self.rows, late])
+            self.app.ledger.reserve([pending])
+            with self.app.ledger.db as db:
+                db.execute("UPDATE observations SET timeline_required=NULL")
+            self.app.deliver()  # A legacy pending timeline is evidence after its acknowledgement.
+            self.app.deliver([new])
+        self.now += 2 * DAY
+        self.app.ledger.clean()
+        self.app.ledger.db.close()
+        self.reopen()
+        with patch("server.send") as export:
+            self.app.deliver([*self.rows, pending, late, new])
+            export.assert_not_called()
+
     def test_cutoff_during_ack_or_concurrent_cleanup_leaves_missed_timeline(self):
         def expire(url, data):
             self.now += 7 * DAY
