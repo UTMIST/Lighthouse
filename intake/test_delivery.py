@@ -1,5 +1,6 @@
 """Faults on either private HTTP hop must leave durable evidence."""
 from email.message import Message
+import hashlib
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -40,6 +41,27 @@ class Delivery(unittest.TestCase):
     def reopen(self):
         self.app.ledger = Ledger(self.path, clock=lambda: self.now)
         self.addCleanup(self.app.ledger.db.close)
+
+    def test_destination_assertion_can_never_change_the_token_identity(self):
+        for producer, env in (("misty", "pilot"), ("misty", "staging"), ("misty", "production"),
+                              ("misty", "local"), ("other", "staging")):
+            identity = {"producer": producer, "environment": env}
+            self.app.registry = {hashlib.sha256(b"test").hexdigest(): identity}
+            for values in ([], ["pilot"], ["local"], ["staging"], ["production"], [env, env], [""]):
+                headers = Message()
+                headers["Authorization"] = "Bearer test"
+                for value in values:
+                    headers["X-Lighthouse-Environment"] = value
+                if values == ([env] if producer == "misty" else []):
+                    self.assertEqual(self.app.producer(headers), identity)
+                else:
+                    with self.assertRaises(BadInput) as result:
+                        self.app.producer(headers)
+                    self.assertEqual(result.exception.code, 403)
+                headers["Authorization"] = "Bearer test"
+                with self.assertRaises(BadInput) as result:
+                    self.app.producer(headers)
+                self.assertEqual(result.exception.code, 401)
 
     def test_invalid_collector_response_never_clears_either_tier(self):
         short = Response(b"{}")

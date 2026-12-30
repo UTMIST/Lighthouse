@@ -93,7 +93,8 @@ def send(logs, token, url):
         raise ValueError("intake requires HTTPS outside loopback")
     data = {"resourceLogs": [{"scopeLogs": [{"scope": {"name": "lighthouse.misty.fixture"}, "logRecords": logs}]}]}
     req = Request(url, data=json.dumps(data).encode(), headers={
-        "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        "X-Lighthouse-Environment": "pilot"})
     with build_opener(NoRedirects()).open(req, timeout=15) as response:
         payload = json.loads(response.read() or b"{}")
         if int(payload.get("partialSuccess", {}).get("rejectedLogRecords", 0)):

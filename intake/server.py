@@ -52,6 +52,18 @@ class Intake:
                 return identity
         raise BadInput("producer credential required", 401)
 
+    def producer(self, headers):
+        credentials = headers.get_all("Authorization", [])
+        if len(credentials) != 1:
+            raise BadInput("one producer credential required", 401)
+        identity = self.authenticate(credentials[0])
+        # This is a destination assertion only. Producer and environment
+        # continue to come exclusively from the credential registry.
+        expected = [identity["environment"]] if identity["producer"] == "misty" else []
+        if headers.get_all("X-Lighthouse-Environment", []) != expected:
+            raise BadInput("producer scope mismatch", 403)
+        return identity
+
     def admit(self, identity, count):
         key = identity["producer"], identity["environment"]
         now = time.monotonic()
@@ -151,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path != "/v1/logs":
                 raise BadInput("unknown endpoint", 404)
-            identity = intake.authenticate(self.headers.get("Authorization"))
+            identity = intake.producer(self.headers)
             if self.headers.get_content_type() != "application/json" or self.headers.get("Content-Encoding", "identity") != "identity":
                 raise BadInput("expected uncompressed OTLP/HTTP JSON", 415)
             sizes = self.headers.get_all("Content-Length", [])

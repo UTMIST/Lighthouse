@@ -17,6 +17,8 @@ SECRETS = ROOT / ".lighthouse" / "secrets"
 
 def send(url, token=None, data=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if url.endswith("/v1/logs"):
+        headers["X-Lighthouse-Environment"] = "pilot"
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, None if data is None else json.dumps(data).encode(), headers)

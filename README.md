@@ -21,6 +21,14 @@ The verification submits all four fixture cases twice through authenticated OTLP
 | `lighthouse_hourly` | 30 days | Revisioned counts by start hour and initial deployment |
 | `lighthouse_daily` | Indefinite | Production service/day, observed, affected, unknown outcomes, coverage and metric version |
 
+All Misty writers must send exactly one `X-Lighthouse-Environment` header matching
+their registered token scope. For example, the pilot replay sends `pilot`, and the
+Misty staging relay sends `staging`. Other producers omit the header. Missing,
+duplicate or mismatched assertions fail with HTTP 403 before reservation.
+The credential is authoritative even when log attributes claim another environment.
+Pause existing Misty writers during upgrade, update intake and the writers together,
+then verify the scoped pilot before enabling staging. Old intake ignores the header.
+
 The seven-day timeline keeps every Misty [recording marker](https://github.com/UTMIST/Misty/blob/860dd08e2860beca9846e36eb5616a2a453cb672/packages/auth/platform_auth/telemetry_contract.json#L215-L255), including failures, uncertain outcomes and delivery acknowledgments. Acknowledgment of one step does not establish that a link or PDF was posted. Misty workflow marks with a positive `dropped_before` also stay on the timeline so that reported gaps can override a coverage attestation after raw expiry. The expanded policy applies to new Misty observations. It leaves the other producers’ retention unchanged. Retries preserve the original tier selection and first acceptance time, so earlier raw-only observations can still be missing from historical timelines.
 
 Start the rollup worker with enrollment covering your first fixture's UTC start hour. Otherwise enrollment begins in the current hour. Statistics for a completed hour remain open to corrections until six days after its end. Synthetic traffic stays in its own hourly stream. A shell running inside the operator checkout can initialize a fresh pilot using the preceding hour.
