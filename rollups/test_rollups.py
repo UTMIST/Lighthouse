@@ -118,6 +118,47 @@ class RollupTest(unittest.TestCase):
             response.read.return_value = b""
             store.write("hourly", [point])
 
+    def test_empty_recreated_timeline_cannot_replace_retained_starts(self):
+        self.store.events = [event("r", "capture.started", self.hour),
+                             event("r", "capture.voice_lost", self.hour + 1)]
+        self.tick(self.deadline - 1)
+        prior = self.latest(self.hour)
+        self.store.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "retained timeline evidence"):
+            self.tick(self.deadline)
+        self.assertEqual(self.latest(self.hour), prior)
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+        self.tick(self.hour + TIMELINE + 1)
+        total = self.latest(self.hour)
+        self.assertEqual((total["observed"], total["affected"], total["coverage_reason"]),
+                         (1, 1, "inputs_expired"))
+
+    def test_earlier_start_can_move_cohort_without_invalidating_original_evidence(self):
+        self.store.events = [event("r", "capture.started", self.hour)]
+        self.tick(self.deadline - 2 * HOUR)
+        self.store.events.append(event("r", "capture.started", self.hour - 1, self.deadline - HOUR))
+        self.tick(self.deadline)
+        self.assertEqual(self.latest(self.hour)["observed"], 0)
+        self.assertEqual(self.latest(self.hour - HOUR)["observed"], 1)
+
+    def test_missing_gap_report_cannot_upgrade_coverage(self):
+        tags = dict(producer="misty", environment="staging", traffic="synthetic")
+        proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)
+        self.store.write("hourly", [Point("coverage_hours", tags, proof, self.hour)])
+        self.store.events = [event(None, "telemetry.dropped", self.hour, **tags)]
+        self.tick(self.deadline - 1, "staging")
+        self.store.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "retained timeline evidence"):
+            self.tick(self.deadline, "staging")
+        self.assertEqual(self.latest(self.hour, "staging")["coverage_reason"], "reported_gap")
+
+    def test_lost_final_hour_cannot_be_regenerated_as_an_empty_hour(self):
+        self.tick(self.deadline - 1)
+        self.store.tables.pop("workload_hours")
+        with self.assertRaisesRegex(RuntimeError, "missing finalized hour"):
+            self.tick(self.deadline)
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+
     def test_empty_initialized_timeline_is_a_valid_result(self):
         reader = Influx.__new__(Influx)
         columns = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",

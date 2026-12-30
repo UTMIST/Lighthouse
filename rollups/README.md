@@ -41,6 +41,10 @@ To disable staging, stop the producer’s export, revoke its token with `python3
 
 Bootstrap creates the timeline table and all columns used for correlation and gap detection.
 If any are unavailable the tick fails before publishing counts or advancing the cursor.
+The worker also checks for missing finalized hours inside hourly retention,
+a drop below the number of previously observed start references in a retained hour,
+and disappearing gap reports. A newly discovered earlier start can still move
+a recording between cohorts when the original evidence remains present.
 Restore the schema **and its data** before resuming. Recreating an empty table after data
 loss cannot establish coverage. A successful query on an initialized, quiet stream can
 return zero observations. Coverage still requires independent evidence. The worker

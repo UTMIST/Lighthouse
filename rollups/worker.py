@@ -124,6 +124,18 @@ class Worker:
         for start in range(read_start, current, DAY):
             rows = self.store.read_hours(start, min(start + DAY, current), self.scope + " AND metric=" + string(VERSION))
             groups.update(latest_revisions(rows))
+        # Validate retained inputs before publishing any revision. An empty
+        # result from a recreated table cannot disprove a previous observation.
+        for hour in range(read_start, min(current, next_hour), HOUR):
+            if hour not in groups or not total_row(groups[hour])["final"]:
+                raise RuntimeError(f"missing finalized hour {iso(hour)}")
+        for hour, group in groups.items():
+            prior = total_row(group)
+            if prior["final"] or hour <= scanned_at - TIMELINE:
+                continue
+            if (prior["observed"] > len(cohorts.start_evidence[hour]) or
+                    prior["coverage_reason"] == "reported_gap" and hour not in cohorts.gaps):
+                raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
         lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
         next_hour = max(next_hour, earliest_hour)

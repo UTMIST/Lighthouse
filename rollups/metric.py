@@ -49,6 +49,7 @@ class Counts:
 class Cohorts:
     def __init__(self, rows, as_of):
         self.starts = {}
+        self.start_evidence = defaultdict(set)
         self.late_starts = defaultdict(set)
         self.outcomes = defaultdict(list)
         self.gaps = set()
@@ -80,6 +81,9 @@ class Cohorts:
                 if accepted > hour + HOUR + CORRECTION:
                     self.late_starts[hour].add(row["event_id"])
                     continue
+                # A correction can move the cohort earlier. The original
+                # observation must still exist until its own retention cutoff.
+                self.start_evidence[hour].add(ref)
                 key = (source, row["event_id"], row.get("deployment") or "unknown")
                 if ref not in self.starts or key < self.starts[ref]:
                     self.starts[ref] = key
