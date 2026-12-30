@@ -94,6 +94,26 @@ class Delivery(unittest.TestCase):
             client.return_value.getresponse.return_value = Response(b"", 204)
             send("http://influxdb:8181/path", b"point", core_token="test")
 
+    def test_conflicting_or_nonempty_acknowledgements_are_not_confirmations(self):
+        for headers in [[("Content-Length", "2"), ("Content-Length", "2")],
+                        [("Content-Length", "2"), ("Transfer-Encoding", "chunked")],
+                        [("Content-Length", "-1")], [("Transfer-Encoding", "unknown")],
+                        [("Content-Type", "application/json")]]:
+            reply = Response(b"{}")
+            for name, value in headers:
+                reply.headers[name] = value
+            with self.assertRaises(OSError):
+                check_collector(reply)
+        with patch("delivery.HTTPConnection") as client:
+            for body, header in [(b"error", None), (b"", ("Content-Length", "42")),
+                                 (b"", ("Transfer-Encoding", "chunked"))]:
+                reply = Response(body, 204)
+                if header:
+                    reply.headers[header[0]] = header[1]
+                client.return_value.getresponse.return_value = reply
+                with self.assertRaises(OSError):
+                    send("http://influxdb:8181/path", b"point", core_token="test")
+
     def test_tiers_recover_independently_across_restart_and_duplicate_replay(self):
         def fail_timeline(url, data):
             if url == TIER_URLS["timeline"]:

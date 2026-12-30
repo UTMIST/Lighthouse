@@ -1,4 +1,5 @@
 import copy
+from email.message import Message
 import os
 import tempfile
 import unittest
@@ -108,6 +109,7 @@ class RollupTest(unittest.TestCase):
         point = Point("workload_hours", {"producer": "misty"}, {"observed": 1}, self.hour)
         with patch("rollups.store.urlopen") as send:
             response = send.return_value.__enter__.return_value
+            response.headers = Message()
             response.status = 200
             response.read.return_value = b'{"error":"unavailable"}'
             with self.assertRaisesRegex(RuntimeError, "Core HTTP"):

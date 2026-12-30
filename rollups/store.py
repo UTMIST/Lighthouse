@@ -6,11 +6,45 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .metric import DAY, INTERESTING, iso
 
 PAGE = 2048
+MAX_DRAIN_BYTES = 4096
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Both peers are configured private origins. Never forward a token to another
+# origin or interpret a redirected response as proof of a successful write.
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate response field")
+    return result
+
+
+def read_response(response, *, empty=False, limit=None):
+    lengths = response.headers.get_all("Content-Length", [])
+    transfer = response.headers.get_all("Transfer-Encoding", [])
+    if (len(lengths) > 1 or lengths and not re.fullmatch(r"[0-9]{1,19}", lengths[0]) or
+            transfer and (lengths or len(transfer) != 1 or transfer[0].lower() != "chunked")):
+        raise ValueError("ambiguous response framing")
+    if empty:
+        if transfer or lengths and int(lengths[0]) or response.read(1):
+            raise ValueError("expected empty Core acknowledgement")
+        return b""
+    data = response.read() if limit is None else response.read(limit + 1)
+    if (limit is not None and len(data) > limit) or (lengths and int(lengths[0]) != len(data)):
+        raise ValueError("invalid response size")
+    return data
 
 
 def string(value):
@@ -64,14 +98,14 @@ class Influx:
             with urlopen(request, timeout=90) as response:
                 if response.status != expected:
                     raise RuntimeError(f"unexpected Core HTTP status {response.status}")
-                return response.read()
+                return read_response(response, empty=expected == 204)
         except HTTPError as error:
-            reason = error.read(1200).decode(errors="replace")
-            raise RuntimeError(f"InfluxDB HTTP {error.code}: {reason}") from error
+            error.close()
+            raise RuntimeError(f"InfluxDB HTTP {error.code}") from error
 
     def query(self, tier, sql):
         body = json.dumps({"db": f"{self.prefix}_{tier}", "q": sql, "format": "json"}).encode()
-        rows = json.loads(self.request("/api/v3/query_sql", body, "application/json"))
+        rows = json.loads(self.request("/api/v3/query_sql", body, "application/json"), object_pairs_hook=unique_fields)
         if not isinstance(rows, list):
             raise ValueError("unexpected SQL result")
         return rows
@@ -89,7 +123,13 @@ class Influx:
     def drained_through(self, through_ns):
         url = self.intake + "/internal/drain?" + urlencode({"through_ns": through_ns})
         with urlopen(url, timeout=10) as response:
-            status = json.load(response)
+            if (response.status != 200 or len(response.headers.get_all("Content-Type", [])) != 1 or
+                    response.headers.get_content_type() != "application/json"):
+                raise ValueError("unexpected intake drain response")
+            data = read_response(response, limit=MAX_DRAIN_BYTES)
+            status = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+        if not isinstance(status, dict) or status.keys() != {"pending", "oldest_pending_ns"}:
+            raise ValueError("invalid intake drain fields")
         pending, oldest = status["pending"], status["oldest_pending_ns"]
         if type(pending) is not int or pending < 0:
             raise ValueError("invalid intake drain count")

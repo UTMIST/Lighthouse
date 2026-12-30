@@ -44,7 +44,10 @@ If any are unavailable the tick fails before publishing counts or advancing the 
 Restore the schema **and its data** before resuming. Recreating an empty table after data
 loss cannot establish coverage. A successful query on an initialized, quiet stream can
 return zero observations. Coverage still requires independent evidence. The worker
-advances past writes only on the pinned Core write API's HTTP 204 response.
+advances past writes only on the pinned Core write API's empty HTTP 204 response.
+The worker contacts Core and intake directly, without environment proxies or redirects.
+A drain response must be HTTP 200 with an unambiguous JSON pending count and oldest
+arrival. Invalid framing or conflicting fields fail the tick before finalization.
 
 The frozen definition is in [misty.voice_loss.v1.txt](definitions/misty.voice_loss.v1.txt). A recording counts once per distinct support reference, belongs to its earliest capture start, and uses that start's deployment. A later observation with only a trace ID may be joined when that trace maps to exactly one recording by that start hour’s inclusive correction deadline. A reference first accepted after the deadline can neither establish nor invalidate the join, even when the first rollup runs late. A successful drain resolves the capture outcome. A positive voice-loss observation takes precedence. The worker can report an observed recording even if saving or posting the link was never observed.
 
@@ -89,7 +92,7 @@ Only one background export runs per worker. Corrections continue while it copies
 ## Tests
 
 ```sh
-python3 -m unittest rollups.test_rollups rollups.test_archive_recovery
+python3 -m unittest rollups.test_rollups rollups.test_archive_recovery rollups.test_responses
 python3 -m rollups.retention_check
 ```
 

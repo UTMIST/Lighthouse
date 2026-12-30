@@ -2,6 +2,7 @@
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import re
 from urllib.parse import urlsplit
 
 MAX_ACK = 4096
@@ -14,9 +15,21 @@ def unique_object(pairs):
     return result
 
 
+def check_framing(response, *, empty=False):
+    lengths = response.headers.get_all("Content-Length", [])
+    transfer = response.headers.get_all("Transfer-Encoding", [])
+    if (len(lengths) > 1 or lengths and not re.fullmatch(r"[0-9]{1,19}", lengths[0]) or
+            transfer and (lengths or len(transfer) != 1 or transfer[0].lower() != "chunked")):
+        raise OSError("ambiguous acknowledgement framing")
+    if empty and (transfer or lengths and int(lengths[0]) or response.read(1)):
+        raise OSError("expected empty Core acknowledgement")
+
+
 def check_collector(response):
-    if response.status != 200 or response.headers.get_content_type() != "application/json":
+    if (response.status != 200 or len(response.headers.get_all("Content-Type", [])) != 1 or
+            response.headers.get_content_type() != "application/json"):
         raise OSError("unexpected Collector response")
+    check_framing(response)
     length = response.length
     data = response.read(MAX_ACK + 1)
     if len(data) > MAX_ACK or (length is not None and len(data) != length):
@@ -51,5 +64,6 @@ def send(url, data, *, core_token=None):
             if core:
                 if response.status != 204:
                     raise OSError("Core did not confirm the write")
+                check_framing(response, empty=True)
             else:
                 check_collector(response)
