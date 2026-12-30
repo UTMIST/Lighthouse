@@ -10,8 +10,9 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from urllib import error, parse, request
+from urllib import parse
 
+from delivery import send
 from events import BadInput, MAX_RECORDS, envelope, records, uint
 from ledger import Ledger
 
@@ -62,31 +63,43 @@ class Intake:
                 raise BadInput("producer rate exceeded", 429)
             usage.append((now, count))
 
-    def deliver(self, keys=None):
+    def deliver(self, logs=None):
+        # Persist before waiting behind a slow exporter. The drain barrier must
+        # see the original arrival, including while another batch is in flight.
+        started = self.ledger.clock()
+        keys = self.ledger.reserve(logs) if logs is not None else None
         with self.export_lock:
+            failed = False
+            full = False
             for tier in ("timeline", "raw"):
                 batch = self.ledger.pending(tier, keys)
                 if not batch:
                     continue
+                full |= len(batch) == MAX_RECORDS
                 payload = envelope((stamp, json.loads(fields)) for _, stamp, fields in batch)
-                req = request.Request(TIER_URLS[tier], json.dumps(payload).encode(),
-                                      {"Content-Type": "application/json"})
-                with request.urlopen(req, timeout=8) as resp:
-                    try:
-                        reply = json.loads(resp.read())
-                        rejected = reply.get("partialSuccess", {}).get("rejectedLogRecords", 0)
-                        if int(rejected):
-                            raise OSError("Collector rejected records")
-                    except (ValueError, AttributeError, TypeError, HTTPException):
-                        raise OSError("Collector acknowledgement invalid") from None
+                try:
+                    send(TIER_URLS[tier], json.dumps(payload).encode())
+                except (OSError, HTTPException):
+                    # Preserve the failed tier for retry. Raw and timeline have
+                    # separate lifetimes and neither should block the other.
+                    failed = True
+                    continue
                 self.ledger.delivered(tier, [k for k, _, _ in batch])
+            if failed:
+                raise OSError("unconfirmed storage write")
+            if keys is not None:
+                self.ledger.confirm(keys, started)
+            return full
 
     def retry(self):
         while True:
             try:
                 self.ledger.clean()
                 self.pressure()
-                self.deliver()
+                if self.deliver():
+                    # A full retry batch may have more behind it.
+                    time.sleep(0.25)
+                    continue
             except (OSError, ValueError, HTTPException, sqlite3.Error) as exc:
                 print(f"Pending intake delivery will retry ({type(exc).__name__})", flush=True)
             time.sleep(5)
@@ -151,14 +164,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadInput("storage pressure", 503)
             logs = records(json.loads(self.rfile.read(length)), identity, time.time_ns())
             intake.admit(identity, len(logs))
-            keys = intake.ledger.reserve(logs)
-            intake.deliver(keys)
+            intake.deliver(logs)
             self.reply(200, {})
         except BadInput as exc:
             self.reply(exc.code, {"error": str(exc)})
         except (ValueError, UnicodeError, RecursionError):
             self.reply(400, {"error": "invalid JSON"})
-        except (error.URLError, OSError, HTTPException, sqlite3.Error):
+        except (OSError, HTTPException, sqlite3.Error):
             self.reply(503, {"error": "delivery unavailable"})
 
 

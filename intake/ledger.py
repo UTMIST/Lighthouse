@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 
-from events import BadInput, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_eligible
+from events import BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_eligible
 
 
 class Ledger:
@@ -36,6 +36,8 @@ class Ledger:
         with self.lock, self.db:
             now = self.clock()
             for stamp, fields in rows:
+                if stamp <= now - TIMELINE_WINDOW or (stamp <= now - RAW_WINDOW and not timeline_eligible(fields)):
+                    raise BadInput("source timestamp outside eligible tier", 422)
                 wire = json.dumps([stamp, fields], sort_keys=True, separators=(",", ":"))
                 digest = hashlib.sha256(wire.encode()).digest()
                 identity = [fields[k] for k in ("producer", "environment", "event_id")]
@@ -50,8 +52,6 @@ class Ledger:
                     timeline = None
                     if timeline_eligible(fields):
                         timeline = json.dumps({k: v for k, v in fields.items() if k not in RAW_INTS | RAW_TEXT})
-                    if not raw and not timeline or stamp <= now - TIMELINE_WINDOW:
-                        raise BadInput("source timestamp outside eligible tier", 422)
                     self.db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,0)",
                                     (key, digest, stamp, now, raw, timeline))
                 keys.append(key)
@@ -66,13 +66,30 @@ class Ledger:
             query += " AND identity IN (" + ",".join("?" for _ in keys) + ")"
             params.extend(keys)
         with self.lock:
-            return self.db.execute(query + " ORDER BY accepted_ns LIMIT 256", params).fetchall()
+            return self.db.execute(query + " ORDER BY accepted_ns LIMIT ?", [*params, MAX_RECORDS]).fetchall()
 
     def delivered(self, tier, keys):
         assert tier in ("raw", "timeline")
         with self.lock, self.db:
-            self.db.executemany(f"UPDATE observations SET {tier}=NULL WHERE identity=?",
-                                ((k,) for k in keys))
+            window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
+            cutoff = self.clock() - window
+            # Keep expired in-flight timeline rows pending for clean() to mark missed.
+            self.db.executemany(f"UPDATE observations SET {tier}=NULL WHERE identity=? AND source_ns>?",
+                                ((k, cutoff) for k in keys))
+
+    def confirm(self, keys, started):
+        # A pending query excludes expired rows. No eligible rows by itself
+        # cannot distinguish successful delivery from crossing a cutoff.
+        # Cleanup can race with export. Conservatively refuse a request that
+        # crossed the raw cutoff even when cleanup has already nulled its row.
+        query = ("SELECT count(*) FROM observations WHERE missed=0 AND raw IS NULL AND timeline IS NULL "
+                 "AND source_ns>? AND (source_ns<=? OR source_ns>?) "
+                 "AND identity IN (" + ",".join("?" for _ in keys) + ")")
+        with self.lock:
+            now = self.clock()
+            params = [now - TIMELINE_WINDOW, started - RAW_WINDOW, now - RAW_WINDOW, *keys]
+            if self.db.execute(query, params).fetchone()[0] != len(set(keys)):
+                raise BadInput("delivery crossed a retention boundary", 422)
 
     def clean(self):
         with self.lock, self.db:

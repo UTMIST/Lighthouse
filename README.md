@@ -66,7 +66,7 @@ python3 -m ops.restore_check
 | `python3 scripts/check_core_expiry.py` | Query-time expiry and measured physical cleanup in a capped Core instance |
 | `python3 scripts/check_pressure.py` | Storage hysteresis on a physically capped test filesystem and recovery from a failed delivery |
 | `python3 pilot/misty_outage.py` | Misty's recording handlers save a fixture and post a link during a simulated telemetry outage. Requires a sibling Misty checkout and its test dependencies |
-| `python3 -m unittest intake.test_intake` | Recording markers, source-time retention, identity and replay |
+| `python3 -m unittest discover -s intake` | Recording markers, source-time retention, identity, acknowledgements and retry after restart |
 | `python3 -m unittest rollups.test_rollups ops.test_backup` | Late arrivals, immutable daily rows, coverage and verified backup rotation |
 | `python3 -m rollups.retention_check` | Disposable real Core retention boundary and archived counts |
 | `python3 -m ops.restore_check` | Three backup cycles and a restored Core query after hourly expiry |

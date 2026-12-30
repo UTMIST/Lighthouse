@@ -1,0 +1,128 @@
+"""Faults on either private HTTP hop must leave durable evidence."""
+from email.message import Message
+from io import BytesIO
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery import MAX_ACK, check_collector, send
+from events import BadInput, DAY
+from ledger import Ledger
+from server import Intake, TIER_URLS
+
+
+class Response(BytesIO):
+    def __init__(self, data, status=200, content="application/json"):
+        super().__init__(data)
+        self.headers = Message()
+        self.headers["Content-Type"] = content
+        self.status = status
+        self.length = len(data)
+
+
+class Delivery(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "outbox"
+        self.now = 100 * DAY
+        self.app = Intake.__new__(Intake)
+        self.app.export_lock = threading.Lock()
+        self.reopen()
+        self.rows = [(self.now, dict(producer="misty", environment="staging", event_id="one",
+                                    event_name="capture.started", component="bot", operation="recording",
+                                    traffic="synthetic"))]
+
+    def reopen(self):
+        self.app.ledger = Ledger(self.path, clock=lambda: self.now)
+        self.addCleanup(self.app.ledger.db.close)
+
+    def test_invalid_collector_response_never_clears_either_tier(self):
+        short = Response(b"{}")
+        short.length = 10
+        for reply in [Response(b"{}", 202), Response(b"{}", content="text/plain"), short,
+                      Response(b"{}" + b" " * MAX_ACK), Response(b'{"error":"unavailable"}'),
+                      Response(b'{"partialSuccess":{},"partialSuccess":{}}'),
+                      Response(b'{"partialSuccess":{"rejectedLogRecords":5,"rejectedLogRecords":0}}'),
+                      Response(b'{"partialSuccess":{"errorMessage":null}}'),
+                      Response(b'{"partialSuccess":null}'), Response(b"[]"), Response(b""),
+                      *[Response(b'{"partialSuccess":{"rejectedLogRecords":' + count + b'}}')
+                        for count in (b'""', b'"1"', b'1', b'null', b'false', b'0.5', b'0.0', b'-1')]]:
+            with self.subTest(body=reply.getvalue()[:80]), patch("delivery.HTTPConnection") as client:
+                # Use a separate reply object for each tier.
+                client.return_value.getresponse.side_effect = [reply, Response(b"invalid")]
+                with self.assertRaises(OSError):
+                    self.app.deliver(self.rows)
+                for tier in TIER_URLS:
+                    self.assertEqual(len(self.app.ledger.pending(tier)), 1)
+
+    def test_allowed_acknowledgements_and_exact_core_status(self):
+        for data in (b"{}", b'{"partialSuccess":{}}', b'{"partialSuccess":{"rejectedLogRecords":0}}',
+                     b'{"partialSuccess":{"rejectedLogRecords":"0","errorMessage":"warning"}}'):
+            check_collector(Response(data))
+        with patch("delivery.HTTPConnection") as client:
+            for status in (200, 202, 302, 429, 503):
+                client.return_value.getresponse.return_value = Response(b"{}", status)
+                with self.assertRaises(OSError):
+                    send("http://influxdb:8181/path", b"point", core_token="test")
+            client.return_value.getresponse.return_value = Response(b"", 204)
+            send("http://influxdb:8181/path", b"point", core_token="test")
+
+    def test_tiers_recover_independently_across_restart_and_duplicate_replay(self):
+        def fail_timeline(url, data):
+            if url == TIER_URLS["timeline"]:
+                raise OSError("offline")
+
+        with patch("server.send", side_effect=fail_timeline), self.assertRaises(OSError):
+            self.app.deliver(self.rows)
+        self.assertEqual(self.app.ledger.pending("raw"), [])
+        self.app.ledger.db.close()
+        self.now += 100
+        self.reopen()
+        self.assertEqual(self.app.ledger.drain(self.now), {"pending": 1, "oldest_pending_ns": self.now - 100})
+        with patch("server.send") as export:
+            self.app.deliver()
+            self.app.deliver(self.rows * 2)
+            export.assert_called_once()
+            self.assertEqual(export.call_args.args[0], TIER_URLS["timeline"])
+        self.assertEqual(self.app.ledger.drain(self.now)["pending"], 0)
+
+    def test_cutoff_between_reservation_and_write_is_not_a_success(self):
+        original = self.app.ledger.reserve
+
+        def reserve(rows):
+            keys = original(rows)
+            self.now += 7 * DAY
+            return keys
+
+        with patch.object(self.app.ledger, "reserve", reserve), patch("server.send") as export:
+            with self.assertRaises(BadInput) as result:
+                self.app.deliver(self.rows)
+            self.assertEqual(result.exception.code, 422)
+            export.assert_not_called()
+        self.app.ledger.clean()
+        self.assertEqual(self.app.ledger.drain(self.now)["pending"], 1)
+
+    def test_cutoff_during_ack_or_concurrent_cleanup_leaves_missed_timeline(self):
+        def expire(url, data):
+            self.now += 7 * DAY
+            self.app.ledger.clean()
+
+        with patch("server.send", side_effect=expire), self.assertRaises(BadInput):
+            self.app.deliver(self.rows)
+        self.assertEqual(self.app.ledger.drain(self.now)["pending"], 1)
+
+    def test_raw_expiry_cannot_be_mistaken_for_confirmation_after_cleanup(self):
+        def expire(url, data):
+            self.now += 2 * DAY
+            self.app.ledger.clean()
+
+        with patch("server.send", side_effect=expire), self.assertRaises(BadInput):
+            self.app.deliver(self.rows)
+        with patch("server.send") as send_again:
+            self.app.deliver(self.rows)
+            send_again.assert_not_called()
