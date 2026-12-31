@@ -75,7 +75,18 @@ arrival. Invalid framing or conflicting fields fail the tick before finalization
 
 The frozen definition is in [misty.voice_loss.v1.txt](definitions/misty.voice_loss.v1.txt). A recording counts once per distinct support reference, belongs to its earliest capture start, and uses that start's deployment. A later observation with only a trace ID may be joined when that trace maps to exactly one recording by that start hour’s inclusive correction deadline. A reference first accepted after the deadline can neither establish nor invalidate the join, even when the first rollup runs late. A successful drain resolves the capture outcome. A positive voice-loss observation takes precedence. The worker can report an observed recording even if saving or posting the link was never observed.
 
-Hourly totals and deployment rows reside in `lighthouse_hourly.workload_hours`. One revision contains all breakdowns for that hour. The writer checks the full revision digest and submits changed revisions with partial writes disabled. A host-local per-stream lock serializes retries. A changed deployment can disappear from a later revision. Select the latest revision **across the full stream and hour** before reading deployments:
+Hourly totals and deployment rows reside in `lighthouse_hourly.workload_hours`.
+One revision contains all breakdowns for that hour. A host-local per-stream lock
+serializes retries. Writes disable partial acceptance. The worker validates the
+latest revision's metadata, unique deployments and summed counts, and recomputes
+the digest from all rows before reusing it. It reads back the retained final
+hours from Core before publishing a permanent day. A missing or inconsistent
+revision stops publication. Restore the full revision from a matching recovery
+point before retrying. The digest detects inconsistent data and cannot
+authenticate a replacement written with a new digest.
+
+A changed deployment can disappear from a later revision. Select the latest
+revision **across the full stream and hour** before reading deployments.
 
 ```sql
 WITH latest AS (

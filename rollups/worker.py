@@ -10,23 +10,71 @@ from .metric import CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIM
 from .store import Point, string
 
 COUNT_KEYS = ("observed", "affected", "unknown_outcome")
+REVISION_FIELDS = COUNT_KEYS + ("coverage_complete", "coverage_reason", "final", "metric_version")
 STREAM_TRAFFIC = {"pilot": "synthetic", "staging": "synthetic", "production": "live"}
+
+
+def revision_digest(fields, deployments):
+    canonical = json.dumps([fields, deployments], sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def validate_revision(group):
+    """Validate the complete latest group, including previously finalized totals."""
+    total = total_row(group)
+    reason = total.get("coverage_reason")
+    if (total.get("deployment") != "all" or total.get("producer") != "misty" or
+            total.get("environment") not in STREAM_TRAFFIC or
+            total.get("traffic") != STREAM_TRAFFIC[total["environment"]] or
+            total.get("operation") != OPERATION or total.get("metric") != VERSION or
+            total.get("metric_version") != VERSION or
+            reason not in ("unknown", "verified", "reported_gap", "inputs_expired") or
+            total.get("coverage_complete") is not (reason == "verified") or
+            type(total.get("final")) is not bool or reason == "inputs_expired" and not total["final"]):
+        raise RuntimeError("invalid hourly revision metadata")
+    shared = ("producer", "environment", "traffic", "operation", "metric", "metric_version",
+              "coverage_reason", "digest")
+    deployments = {}
+    for row in group:
+        if (any(row.get(k) != total.get(k) for k in shared) or
+                row.get("coverage_complete") is not total["coverage_complete"] or
+                row.get("final") is not total["final"]):
+            raise RuntimeError("inconsistent hourly revision metadata")
+        if (any(type(row.get(k)) is not int or row[k] < 0 for k in COUNT_KEYS) or
+                row["affected"] + row["unknown_outcome"] > row["observed"]):
+            raise RuntimeError("invalid hourly revision counts")
+        if row is total:
+            continue
+        name = row.get("deployment")
+        if row.get("kind") != "deployment" or not isinstance(name, str) or not name or name in deployments:
+            raise RuntimeError("invalid hourly revision deployment")
+        deployments[name] = {k: row[k] for k in COUNT_KEYS}
+    if any(total[k] != sum(counts[k] for counts in deployments.values()) for k in COUNT_KEYS):
+        raise RuntimeError("hourly revision total differs from deployment counts")
+    fields = {k: total[k] for k in REVISION_FIELDS}
+    if total.get("digest") != revision_digest(fields, deployments):
+        raise RuntimeError("hourly revision digest mismatch")
 
 
 def latest_revisions(rows):
     """A complete revision's total and all of its deployments are written in one request."""
     revisions = {}
     for row in rows:
-        hour, rev = timestamp(row["time"]), row["revision"]
+        hour, rev = timestamp(row["time"]), row.get("revision")
+        if (hour % HOUR or not isinstance(rev, str) or len(rev) != 16 or
+                not rev.isascii() or not rev.isdecimal() or int(rev) == 0):
+            raise RuntimeError("invalid hourly revision identity")
         if hour not in revisions or rev > revisions[hour][0]:
             revisions[hour] = (rev, [])
         if rev == revisions[hour][0]:
             revisions[hour][1].append(row)
+    for _, group in revisions.values():
+        validate_revision(group)
     return {hour: group for hour, (_, group) in revisions.items()}
 
 
 def total_row(group):
-    rows = [r for r in group if r["kind"] == "total"]
+    rows = [r for r in group if r.get("kind") == "total"]
     if len(rows) != 1:
         raise RuntimeError("incomplete hourly revision")
     return rows[0]
@@ -101,8 +149,7 @@ class Worker:
 
     def publish(self, hour, group, total, deployments, coverage, reason, final):
         fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
-        canonical = json.dumps([fields, deployments], sort_keys=True, separators=(",", ":")).encode()
-        digest = hashlib.sha256(canonical).hexdigest()
+        digest = revision_digest(fields, deployments)
         if group and total_row(group)["digest"] == digest:
             return group
         number = int(group[0]["revision"]) + 1 if group else 1
@@ -125,6 +172,27 @@ class Worker:
         if self.publications:
             self.store.write("hourly", self.publications)
             self.publications.clear()
+
+    def read_revisions(self, start, end):
+        scope = self.scope + " AND metric=" + string(VERSION)
+        return latest_revisions(self.store.read_hours(start, end, scope))
+
+    def daily_inputs(self, day, earliest, groups):
+        # Read back even revisions just written in this tick. Permanent daily
+        # counts must come from complete, confirmed hourly data in Core.
+        start, end = max(day, earliest), day + DAY
+        if start >= end:
+            return []
+        persisted = self.read_revisions(start, end)
+        inputs = []
+        for hour in range(start, end, HOUR):
+            if hour not in persisted:
+                raise RuntimeError(f"missing finalized hour {iso(hour)}")
+            actual, expected = total_row(persisted[hour]), total_row(groups[hour])
+            if not actual["final"] or any(actual[k] != expected[k] for k in ("revision", "digest")):
+                raise RuntimeError(f"changed finalized hour {iso(hour)}")
+            inputs.append(actual)
+        return inputs
 
     def tick(self, now, since=None):
         current = now // HOUR * HOUR
@@ -157,8 +225,7 @@ class Worker:
         groups = {}
         read_start = max(earliest_hour, min(next_hour, scan, self.checkpoint["next_day"] if self.daily else scan))
         for start in range(read_start, current, DAY):
-            rows = self.store.read_hours(start, min(start + DAY, current), self.scope + " AND metric=" + string(VERSION))
-            groups.update(latest_revisions(rows))
+            groups.update(self.read_revisions(start, min(start + DAY, current)))
         # Validate retained inputs before publishing any revision. An empty
         # result from a recreated table cannot disprove a previous observation.
         for hour in range(read_start, min(current, next_hour), HOUR):
@@ -207,10 +274,7 @@ class Worker:
         if self.daily:
             day = self.checkpoint["next_day"]
             while day + DAY <= next_hour:
-                inputs = [total_row(groups[h]) for h in range(day, day + DAY, HOUR) if h in groups]
-                if any(not r["final"] for r in inputs):
-                    raise RuntimeError("daily finalization encountered a provisional hour")
-                summary = summarize(inputs)
+                summary = summarize(self.daily_inputs(day, earliest_hour, groups))
                 stored = self.store.read_days(day, day + DAY)
                 # If an outage outlived hourly retention, the already committed daily row
                 # is the authoritative record. The cursor may have lagged that commit.

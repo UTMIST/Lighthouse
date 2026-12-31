@@ -248,6 +248,67 @@ class RollupTest(unittest.TestCase):
             self.tick(self.deadline)
         self.assertFalse(self.store.read_days(self.day, self.day + DAY))
 
+    def test_damaged_final_cannot_contribute_to_a_permanent_day(self):
+        hour = self.day
+        self.store.events = [event("r", "capture.started", hour),
+                             event("r", "capture.voice_lost", hour + 1)]
+        self.tick(hour + HOUR + CORRECTION)
+        original = copy.deepcopy(self.store.tables["workload_hours"])
+        for change in ("total", "missing_deployment", "deployment_name", "deployment_digest", "metadata", "both"):
+            rows = self.store.tables["workload_hours"] = copy.deepcopy(original)
+            for key, row in list(rows.items()):
+                if key[0] != hour:
+                    continue
+                if change == "both" or change == "total" and row["kind"] == "total":
+                    row["affected"] = 0
+                if row["kind"] == "deployment":
+                    if change == "missing_deployment":
+                        del rows[key]
+                    elif change == "deployment_name":
+                        row["deployment"] = "other"
+                    elif change == "deployment_digest":
+                        row["digest"] = "0" * 64
+                    elif change == "metadata":
+                        row["coverage_complete"] = True
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "hourly revision"):
+                self.tick(self.deadline)
+            self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+        self.store.tables["workload_hours"] = original
+        self.tick(self.deadline)
+        self.assertEqual(self.store.read_days(self.day, self.day + DAY)[0]["affected"], 1)
+
+    def test_rejects_incomplete_or_duplicate_latest_revision_but_allows_deployment_changes(self):
+        self.store.events = [event("r", "capture.started", self.hour + 1, deployment="old")]
+        self.tick(self.deadline - 1)
+        self.store.events.append(event("r", "capture.started", self.hour, self.deadline, deployment="all"))
+        self.tick(self.deadline)
+        rows = self.store.bounded("workload_hours", self.hour, self.hour + HOUR)
+        latest = latest_revisions(rows)[self.hour]
+        total, = (row for row in latest if row["kind"] == "total")
+        deployment, = (row for row in latest if row["kind"] == "deployment")
+        self.assertEqual((deployment["deployment"], deployment["observed"]), ("all", 1))
+        # An earlier revision's obsolete deployment is not a member of the latest.
+        for invalid in ([deployment], [total], [*latest, deployment], [*latest, total],
+                        [total, dict(deployment, observed=True)], [total, dict(deployment, affected=-1)],
+                        [dict(total, revision="9"), deployment], [total, dict(deployment, kind="extra")]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "hourly revision"):
+                latest_revisions(invalid)
+        self.assertEqual(latest_revisions(list(reversed(rows)))[self.hour], list(reversed(latest)))
+
+    def test_daily_reads_back_an_acknowledged_final_before_advancing(self):
+        self.store.events = [event("r", "capture.started", self.hour)]
+        write = self.store.write
+
+        def incomplete_write(tier, points):
+            write(tier, [p for p in points if p.tags.get("kind") != "deployment"])
+
+        with patch.object(self.store, "write", side_effect=incomplete_write), \
+             self.assertRaisesRegex(RuntimeError, "hourly revision"):
+            self.tick(self.deadline)
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+        with state_db(self.temp.name, "production") as db:
+            self.assertEqual(dict(db.execute("SELECT * FROM progress"))["next_day"], self.day)
+
     def test_empty_initialized_timeline_is_a_valid_result(self):
         reader = Influx.__new__(Influx)
         columns = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
