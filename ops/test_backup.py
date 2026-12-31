@@ -1,13 +1,40 @@
 import io
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from ops.backup import PARTS, STREAM_TIMEOUT, receive, restore, snapshot, stream
+from ops.backup import CHUNK, DEFINITION, LEDGER, PARTS, ROOT, STREAM_TIMEOUT, receive, restore, snapshot, stream
 from rollups.worker import state_db
+
+sys.path.insert(0, str(ROOT / "intake"))
+from ledger import Ledger
+
+PROGRESS = [("first_hour", 0), ("next_day", 0), ("next_hour", 3600 * 10**9)]
+
+
+def source(tmp):
+    src = Path(tmp) / "source"
+    for part in PARTS:
+        (src / part).mkdir(parents=True)
+    (src / "core/lighthouse").mkdir()
+    (src / "core/lighthouse/state").write_bytes(b"test checkpoint")
+    Ledger(src / LEDGER).db.close()
+    shutil.copyfile(ROOT / "rollups" / DEFINITION, src / DEFINITION)
+    with state_db(src / "rollups", "lighthouse-staging") as db:
+        db.executemany("INSERT INTO progress VALUES(?,?)", PROGRESS)
+    return src
+
+
+def candidate(src):
+    archive = io.BytesIO()
+    stream(src, archive)
+    archive.seek(0)
+    return archive
 
 
 class RotationTest(unittest.TestCase):
@@ -50,29 +77,143 @@ class RotationTest(unittest.TestCase):
             self.assertEqual([cmd[-2:] for cmd in commands[4:]],
                              [["start", name] for name in ("influxdb", "intake", "rollup-staging")])
 
+    def test_rejects_new_checksums_over_unusable_ledger_and_altered_definition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            for day in ("2026-01-01", "2026-01-02"):
+                receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+            retained = {p.name: p.read_bytes() for p in dest.glob("*.tar")}
+            unrelated = Path(tmp) / "wrong.sqlite"
+            db = sqlite3.connect(unrelated)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE rehearsal(event_id TEXT)")
+            db.close()
+            for name, bad, error in ((LEDGER, b"", "ledger"), (LEDGER, b"not SQLite", "ledger"),
+                                     (LEDGER, unrelated.read_bytes(), "ledger"), (DEFINITION, b"", "definition"),
+                                     (DEFINITION, b"x" * (src / DEFINITION).stat().st_size, "definition")):
+                with self.subTest(name=name, size=len(bad)):
+                    original = (src / name).read_bytes()
+                    (src / name).write_bytes(bad)
+                    for day in ("2026-01-02", "2026-01-03"):
+                        with self.assertRaisesRegex(ValueError, error):
+                            receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+                    self.assertEqual({p.name: p.read_bytes() for p in dest.glob("*.tar")}, retained)
+                    (src / name).write_bytes(original)
+            ledger = Ledger(src / LEDGER)
+            try:
+                ledger.reserve([(ledger.clock(), dict(producer="misty", environment="pilot", traffic="synthetic",
+                                                      event_id="retry", event_name="start",
+                                                      component="test", operation="check"))])
+                for invalid in ("{", "{}"):
+                    with ledger.db:
+                        ledger.db.execute("UPDATE observations SET raw=?", (invalid,))
+                    with self.assertRaisesRegex(ValueError, "ledger outbox"):
+                        receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
+            finally:
+                ledger.db.close()
+            self.assertEqual({p.name: p.read_bytes() for p in dest.glob("*.tar")}, retained)
+
+    def test_checks_committed_wal_state_and_restores_pending_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            active = Path(tmp) / "active"
+            ledger = Ledger(active)
+            try:
+                ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                now = ledger.clock()
+                ledger.reserve([(now, dict(producer="misty", environment="pilot", traffic="synthetic",
+                                           event_id="retry", event_name="start", component="test", operation="check"))])
+                for suffix in ("", "-wal", "-shm"):
+                    shutil.copyfile(Path(tmp) / ("active" + suffix), src / (LEDGER + suffix))
+                result = receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                restored = Path(tmp) / "recovered"
+                restore(dest / result["latest"], restored)
+                recovered = Ledger(restored / LEDGER)
+                try:
+                    for tier in ("raw", "timeline"):
+                        self.assertEqual(recovered.pending(tier), ledger.pending(tier))
+                        self.assertEqual(len(recovered.pending(tier)), 1)
+                finally:
+                    recovered.db.close()
+                wal = src / (LEDGER + "-wal")
+                valid = wal.read_bytes()
+                wire = candidate(src)
+                limit = 2 * len(wire.getvalue()) + (src / LEDGER).stat().st_size + 2 * len(valid) - 1
+                with self.assertRaisesRegex(ValueError, "insufficient verification space"):
+                    receive(dest, limit, wire, "2026-01-02", "staging")
+                for bad in (b"", b"garbage", valid[:-1], valid[:-1] + bytes([valid[-1] ^ 1])):
+                    wal.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, "ledger"):
+                        receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                (src / (LEDGER + "-shm")).unlink()
+                wal.write_bytes(valid + valid[32:64])
+                with self.assertRaisesRegex(ValueError, "ledger WAL tail"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                # A healthy base file must not mask committed, invalid pressure state.
+                with ledger.db:
+                    ledger.db.execute("DELETE FROM pressure")
+                for suffix in ("-wal", "-shm"):
+                    shutil.copyfile(Path(tmp) / ("active" + suffix), src / (LEDGER + suffix))
+                with self.assertRaisesRegex(ValueError, "ledger state"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                self.assertEqual([p.name for p in dest.glob("*.tar")], [result["latest"]])
+            finally:
+                ledger.db.close()
+
+    def test_reused_wal_and_legacy_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            ledger = Ledger(src / LEDGER)
+            try:
+                ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                for i in range(300):
+                    ledger.pressure(10 if i % 2 else 90)
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
+            finally:
+                ledger.db.close()
+            receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
+
+    def test_enrollment_evidence_can_exceed_one_mib_but_must_be_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            with state_db(src / "rollups", "lighthouse-staging") as db:
+                db.execute("INSERT INTO progress VALUES('evidence_count', 16000)")
+                db.execute("""CREATE TABLE IF NOT EXISTS evidence(
+                    fingerprint BLOB PRIMARY KEY, hour INTEGER NOT NULL, owner BLOB) WITHOUT ROWID""")
+                db.executemany("INSERT INTO evidence VALUES(?, 0, ?)",
+                               ((i.to_bytes(32, "big"), bytes(32)) for i in range(16000)))
+            size = (src / "rollups/lighthouse-staging.sqlite").stat().st_size
+            self.assertGreater(size, CHUNK)
+            archive = candidate(src)
+            with self.assertRaisesRegex(ValueError, "insufficient verification space"):
+                receive(dest, len(archive.getvalue()) + size - 1, archive, "2026-01-01", "staging")
+            receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+            with state_db(src / "rollups", "lighthouse-staging") as db:
+                db.execute("UPDATE evidence SET hour=1 WHERE fingerprint=?", (bytes(32),))
+            with self.assertRaisesRegex(ValueError, "invalid cursor evidence"):
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            with state_db(src / "rollups", "lighthouse-staging") as db:
+                db.execute("DELETE FROM evidence")
+            with self.assertRaisesRegex(ValueError, "evidence count"):
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+
     def test_rotates_only_after_verified_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "source"
+            src = source(tmp)
             dest = Path(tmp) / "backup"
-            for part in PARTS:
-                (src / part).mkdir(parents=True)
-            (src / "core/lighthouse").mkdir()
-            (src / "core/lighthouse/state").write_bytes(b"test checkpoint")
-            (src / "intake/intake.sqlite3").write_bytes(b"test ledger")
-            definition = "definitions/misty.voice_loss.v1.txt"
-            (src / definition).write_bytes(b"test definition")
-            progress = [("first_hour", 0), ("next_day", 0), ("next_hour", 3600 * 10**9)]
-            with state_db(src / "rollups", "lighthouse-staging") as db:
-                db.executemany("INSERT INTO progress VALUES(?,?)", progress)
-            archive = io.BytesIO()
-            stream(src, archive)
-            data = archive.getvalue()
+            data = candidate(src).getvalue()
             for day in ("2026-01-01", "2026-01-02"):
                 receive(dest, 4 * len(data), io.BytesIO(data), day, "staging")
-            for candidate, limit in ((data.replace(b"test ledger", b"lost ledger"), 4 * len(data)),
+            for invalid, limit in ((data.replace(b"test checkpoint", b"lost checkpoint"), 4 * len(data)),
                                      (data, 2 * len(data)), (data[:1024], 4 * len(data))):
                 with self.assertRaises(ValueError):
-                    receive(dest, limit, io.BytesIO(candidate), "2026-01-03", "staging")
+                    receive(dest, limit, io.BytesIO(invalid), "2026-01-03", "staging")
                 self.assertEqual(len(list(dest.glob("*.tar"))), 2)
             with self.assertRaisesRegex(ValueError, "missing production cursor"):
                 receive(dest, 4 * len(data), io.BytesIO(data), "2026-01-03", "production")
@@ -91,18 +232,18 @@ class RotationTest(unittest.TestCase):
                 self.assertEqual(sorted(p.name[-6:] for p in dest.glob("*.tar")), ["01.tar", "02.tar"])
                 self.assertFalse((dest / ".lighthouse-candidate.tar").exists())
             result = receive(dest, 4 * len(data), io.BytesIO(data), "2026-01-03", "staging")
-            self.assertEqual(result["progress"], dict(progress))
+            self.assertEqual(result["progress"], dict(PROGRESS))
             self.assertEqual(sorted(p.name[-6:] for p in dest.glob("*.tar")), ["02.tar", "03.tar"])
             output = Path(tmp) / "recovered"
             restore(dest / "lighthouse-2026-01-03.tar", output)
             self.assertEqual((output / "core/lighthouse/state").read_bytes(), b"test checkpoint")
-            self.assertEqual((output / "intake/intake.sqlite3").read_bytes(), b"test ledger")
-            self.assertEqual((output / definition).read_bytes(), b"test definition")
+            self.assertEqual((output / LEDGER).read_bytes(), (src / LEDGER).read_bytes())
+            self.assertEqual((output / DEFINITION).read_bytes(), (src / DEFINITION).read_bytes())
             cursor = output / "rollups/lighthouse-staging.sqlite"
             db = sqlite3.connect(cursor.as_uri() + "?mode=ro", uri=True)
             try:
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
-                self.assertEqual(db.execute("SELECT key, ns FROM progress ORDER BY key").fetchall(), progress)
+                self.assertEqual(db.execute("SELECT key, ns FROM progress ORDER BY key").fetchall(), PROGRESS)
             finally:
                 db.close()
             with self.assertRaises(ValueError):

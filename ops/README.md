@@ -49,6 +49,26 @@ Bootstrap provisions independent named Core admin tokens for the writer, MCP rea
 
 ## Ledger capacity and upgrades
 
+### Upgrade the ingestion services together
+
+Start with a verified cold backup and the [installation settings](#pin-each-installation) for this project. Pause producers and scheduled backups. Stop the enrolled worker, intake, Collector and writer before updating the checkout. For example, on an existing staging installation run
+
+```sh
+docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" --profile staging stop rollup-staging intake collector influx-writer
+```
+
+Update both operator checkouts and the Misty senders. Perform any offline ledger work below while intake is stopped. Rerun bootstrap to check retention and provision credentials, then explicitly recreate all three ingestion services. Compose may reuse running processes when only files inside a bind mount have changed. In particular, the writer loads its Python code and Core token at startup. A producer token change recreates intake alone.
+
+```sh
+python3 scripts/bootstrap.py
+docker compose -f compose.yaml -f "$LIGHTHOUSE_HOST_FILE" up -d --no-deps --force-recreate influx-writer collector intake
+docker compose -f compose.yaml -f compose.rollups.yaml -f "$LIGHTHOUSE_HOST_FILE" --profile staging up -d --no-deps --force-recreate rollup-staging
+```
+
+Check each command before continuing. Substitute the enrolled worker and profile for other installations. For a local pilot omit the host overlay and profile, and use `rollup-pilot`. Keep the existing worker state and enrollment. Check storage pressure and the worker cursor, then confirm delivery to **both** tiers and stable first acceptance on replay. Run `python3 scripts/check_intake.py` on the pilot or use the scoped synthetic relay on staging. Inspect failures and pending work before resuming producers and backups. Intake health alone cannot verify the writer.
+
+### Preserve the intake ledger
+
 Stop the old intake before launching the new version against its ledger. Startup adds a nullable `timeline_required` column. New reservations remember their original tier selection even after delivery or expiry removes the payloads. For older rows, a queued timeline, an event in the initial shared timeline policy or an acceptance time already beyond the raw window establishes timeline eligibility. After 48 hours an ambiguous replay fails the batch with HTTP 422. Preserve the original acceptance and investigate the stored evidence before deciding whether a timeline exists.
 
 **Before rolling back** to an intake that inserts seven positional values, stop intake, verify a fresh backup and use the offline steps below with `sudo python3 ops/upgrade_ledger.py --legacy-columns "$LIGHTHOUSE_STATE_ROOT/intake/intake.sqlite3"` as the middle command. Use the new maintenance script and SQLite 3.35 or later. Then start the older intake. This removes only the added column under an exclusive transaction, preserves all original observations, queues and pressure state, and checks database integrity. A later upgrade treats those rows as legacy observations. Never start both versions against one ledger.
@@ -73,7 +93,9 @@ Use a separate staging SSH target and forced command pointing at the staging che
 
 `ops/backup-source` requires `.lighthouse/host.env` in its own checkout and checks that the primary mount exists before stopping services. Verify all paths and the Compose project before scheduling. The snapshot lock serializes backup sources only. Keep maintenance, manual ticks, producer add/rotate/revoke and other Compose operations out of the entire cold backup window, including restarts and catch-up runs.
 
-**Update existing receiver jobs** to pass `--stream pilot`, `--stream staging` or `--stream production` for the enrolled installation. Complete the first worker tick before scheduling. The receiver checks for the expected ledger, metric definition and cold SQLite cursor, verifies its integrity and checks that the UTC checkpoints are aligned and ordered. Reserve up to an additional MiB for cursor verification alongside the three copies. Missing, corrupt or inconsistent cursors fail rotation. Compare the logged checkpoints against enrollment and recent worker output to catch stale mounts.
+**Update existing receiver jobs** to pass `--stream pilot`, `--stream staging` or `--stream production` for the enrolled installation. Complete the first worker tick before scheduling. Keep the receiver checkout’s frozen metric definition in sync with the source. The receiver compares its contents byte for byte, checks the selected SQLite cursor’s integrity, checkpoint order, UTC alignment and any recorded evidence count, then opens a separate scratch copy of the intake ledger. SQLite replays committed WAL frames into that copy before integrity, observation and pressure checks. A failed check leaves the retained recovery points in place. Investigate the source or increase the budget and retry. Never discard a WAL to make a check pass.
+
+Budget for two retained archives, the incoming archive and verification scratch on the receiver filesystem. The cursor and intake checks run sequentially. Reserve the larger of the cursor size and the ledger file size plus twice its WAL size, with additional room for filesystem overhead. Measure the cursor at peak usage. Allow roughly 100–200 bytes per retained start or outcome for rollup evidence and account for SQLite high-water marks. Compare the logged checkpoints against enrollment and recent worker output to catch stale mounts.
 
 Run the receiver in a private checkout on NVIDIA. A dedicated SSH identity can invoke the fixed `ops/backup-source` command on TT. Restrict that identity in TT's authorized_keys to the absolute backup-source command with the OpenSSH `restrict` option. Pin the TT host key and use an NVIDIA-local SSH alias `lighthouse-tt-backup` for its address and backup identity. A scheduled run needs noninteractive access to Docker on TT and write access to the recovery directory on NVIDIA.
 
@@ -113,7 +135,7 @@ The source allows 75 seconds for each Compose stop or restart and ten minutes fo
 
 ### Verify the restored staging cursor
 
-Before resuming an enrolled staging worker, check the restored tree for `rollups/lighthouse-staging.sqlite`. Standalone archive verification and restoration still accept older snapshots without this check. Open the restored cursor read-only and compare `first_hour` and `next_hour` with the expected enrollment and last checkpoint.
+Before resuming an enrolled staging worker, check the restored tree for `rollups/lighthouse-staging.sqlite`. Standalone `verify` and `restore` check archive contents against the manifest and still accept older snapshots without the receiver’s SQLite and definition checks. Verify the recovered metric definition against the release and open the recovered ledger alongside its WAL in an isolated, writable directory. Check its integrity, pressure state and pending deliveries. Open the restored cursor read-only and compare `first_hour` and `next_hour` with the expected enrollment and last checkpoint.
 
 ```sh
 sqlite3 -readonly /path/to/new-recovery/rollups/lighthouse-staging.sqlite \
@@ -122,4 +144,4 @@ sqlite3 -readonly /path/to/new-recovery/rollups/lighthouse-staging.sqlite \
 
 Stop on missing or inconsistent state. Linux restore as root adjusts Core ownership only. Give the restored `rollups` directory and its contents to `LIGHTHOUSE_ROLLUP_UID:LIGHTHOUSE_ROLLUP_GID` and verify the worker can create its lock, update SQLite and read its own checkout’s `rollup-token`. Confirm the host overlay and rollup bind both use the recovered paths before starting services.
 
-To rehearse without either host, run `python3 -m ops.restore_check`. This uses a disposable on-disk Core, writes a production-shaped daily result and an expired hourly control, rotates three recovery points, then starts Core on the restored files and queries both tiers. It verifies the definition, observed/affected counts and partial coverage. Live recovery also needs the separately escrowed secrets and access configuration.
+To rehearse without either host, run `python3 -m ops.restore_check`. This uses a disposable on-disk Core, writes a production-shaped daily result and an expired hourly control, rotates three recovery points, then starts Core on the restored files and queries both tiers. It verifies the definition, pending raw and timeline deliveries in the recovered intake ledger, observed/affected counts and partial coverage. Live recovery also needs the separately escrowed secrets and access configuration.

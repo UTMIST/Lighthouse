@@ -1,6 +1,6 @@
 """Stream a cold Lighthouse recovery point and keep two verified UTC days."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -27,6 +27,9 @@ HOUR = 3600 * 10**9
 DAY = 24 * HOUR
 STREAM_TIMEOUT = 600
 SERVICE_TIMEOUT = 75
+LEDGER = "intake/intake.sqlite3"
+DEFINITION = "definitions/misty.voice_loss.v1.txt"
+WAL_INDEX_VERSION = 3007000
 
 
 class DigestReader:
@@ -73,41 +76,159 @@ def require_files(hashes):
         raise ValueError("snapshot lacks the Core node, intake ledger or metric definitions")
 
 
-def check_cursor(path, stream, scratch):
-    """Check the cold per-stream checkpoint in the candidate before rotating."""
+def copy_member(archive, name, destination):
+    with archive.extractfile(name) as source, destination.open("xb") as target:
+        shutil.copyfileobj(source, target, CHUNK)
+
+
+def check_wal(db, path, archive, names):
+    # SQLite stops replay at the first bad frame, even on a nominally
+    # successful open. Check the recovered commit against the cold WAL.
+    busy, frames, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    if busy or frames < 0 or frames != copied:
+        raise ValueError("incomplete intake ledger WAL recovery")
+    if LEDGER + "-shm" in names:
+        # SQLite's wal-index header records iVersion and mxFrame in the
+        # source machine's byte order. Never install this transient index.
+        with archive.extractfile(LEDGER + "-shm") as source:
+            header = source.read(48)
+        order = "little" if int.from_bytes(header[:4], "little") == WAL_INDEX_VERSION else "big"
+        if (len(header) != 48 or int.from_bytes(header[:4], order) != WAL_INDEX_VERSION or
+                int.from_bytes(header[16:20], order) != frames):
+            raise ValueError("intake ledger WAL disagrees with its cold index")
+    if path.stat().st_size:
+        page_size, = db.execute("PRAGMA page_size").fetchone()
+        end = 32 + frames * (24 + page_size)
+        if not frames or end > path.stat().st_size:
+            raise ValueError("unreadable intake ledger WAL")
+        if end < path.stat().st_size:
+            # SQLite can reuse a large WAL. Only an older generation's
+            # unused tail (different salt) is safe to ignore.
+            with path.open("rb") as wal:
+                wal.seek(16)
+                salt = wal.read(8)
+                wal.seek(end + 8)
+                tail = wal.read(8)
+            if len(tail) != 8 or tail == salt:
+                raise ValueError("incomplete intake ledger WAL tail")
+
+
+def check_observations(db):
+    columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
+    paused = db.execute("SELECT paused FROM pressure LIMIT 2").fetchall()
+    if columns.get("identity") != 1 or paused not in ([(0,)], [(1,)]):
+        raise ValueError("invalid intake ledger state")
+    # The seven-column pre-upgrade ledger is still recoverable.
+    invalid = """typeof(identity)!='blob' OR length(identity)!=32
+        OR typeof(digest)!='blob' OR length(digest)!=32
+        OR typeof(source_ns)!='integer' OR typeof(accepted_ns)!='integer'
+        OR missed NOT IN (0,1) OR missed IS NULL OR (missed=1 AND timeline IS NOT NULL)
+        OR (raw IS NOT NULL AND typeof(raw)!='text')
+        OR (timeline IS NOT NULL AND typeof(timeline)!='text')"""
+    if "timeline_required" in columns:
+        invalid += " OR timeline_required NOT IN (0,1) OR (timeline_required=0 AND timeline IS NOT NULL)"
+    if db.execute(f"SELECT 1 FROM observations WHERE {invalid} LIMIT 1").fetchone():
+        raise ValueError("invalid intake ledger observation")
+    # SQLite integrity_check cannot detect an unreadable pending delivery.
+    for accepted, raw, timeline in db.execute("""
+            SELECT accepted_ns,raw,timeline FROM observations
+            WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
+        for pending in (raw, timeline):
+            if pending is None:
+                continue
+            try:
+                fields = json.loads(pending)
+            except ValueError as exc:
+                raise ValueError("invalid intake ledger outbox JSON") from exc
+            required = ("producer", "environment", "event_id", "component", "operation", "event_name")
+            if (not isinstance(fields, dict) or fields.get("accepted_ns") != accepted or
+                    any(not isinstance(fields.get(key), str) or not fields[key] for key in required)):
+                raise ValueError("invalid intake ledger outbox record")
+
+
+def check_ledger(archive, names, directory, scratch):
+    if LEDGER not in names:
+        raise ValueError("missing intake ledger")
+    wal = LEDGER + "-wal"
+    if LEDGER + "-journal" in names or (LEDGER + "-shm" in names and wal not in names):
+        raise ValueError("unexpected intake ledger journal or missing WAL")
+    size = archive.getmember(LEDGER).size
+    wal_size = archive.getmember(wal).size if wal in names else 0
+    # During recovery the private copy can grow by at most the WAL payload.
+    if not size or size + 2 * wal_size > scratch:
+        raise ValueError("invalid intake ledger size or insufficient verification space")
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        path = Path(tmp) / "intake.sqlite3"
+        copy_member(archive, LEDGER, path)
+        if wal in names:
+            copy_member(archive, wal, Path(tmp) / "intake.sqlite3-wal")
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+                # Exclusive locking rebuilds the index in memory. Immutable
+                # mode would silently ignore committed WAL-only changes.
+                db.execute("PRAGMA locking_mode=EXCLUSIVE")
+                if db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+                    raise ValueError("unexpected intake ledger journal mode")
+                if wal in names:
+                    check_wal(db, Path(tmp) / "intake.sqlite3-wal", archive, names)
+                if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError("intake ledger integrity check failed")
+                check_observations(db)
+        except sqlite3.Error as exc:
+            raise ValueError("unreadable intake ledger") from exc
+
+
+def check_cursor(db):
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise ValueError("cursor integrity check failed")
+    state = dict(db.execute("SELECT key,ns FROM progress"))
+    first, hour, day = (state.get(k) for k in ("first_hour", "next_hour", "next_day"))
+    if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
+            first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
+        raise ValueError("inconsistent enrollment cursor")
+    if "evidence_count" in state:
+        count, = db.execute("SELECT count(*) FROM evidence").fetchone()
+        if state["evidence_count"] != count:
+            raise ValueError("cursor evidence count mismatch")
+        if db.execute("""SELECT 1 FROM evidence WHERE
+                typeof(fingerprint)!='blob' OR length(fingerprint)!=32
+                OR typeof(hour)!='integer' OR hour<0 OR hour%?!=0
+                OR (owner IS NOT NULL AND (typeof(owner)!='blob' OR length(owner)!=32)) LIMIT 1""",
+                      (HOUR,)).fetchone():
+            raise ValueError("invalid cursor evidence")
+    return {"first_hour": first, "next_hour": hour, "next_day": day}
+
+
+def check_candidate(path, stream, scratch):
+    """Check the cold ledger, enrolled cursor and definition before rotating."""
     if stream not in STREAMS:
         raise ValueError("unknown enrollment")
     name = f"rollups/lighthouse-{stream}.sqlite"
     with tarfile.open(path, "r:") as archive:
         names = set(archive.getnames())
-        if not {"intake/intake.sqlite3", "definitions/misty.voice_loss.v1.txt"} <= names:
-            raise ValueError("missing intake ledger or metric definition")
+        expected = (ROOT / "rollups" / DEFINITION).read_bytes()
+        if not expected or DEFINITION not in names or archive.getmember(DEFINITION).size != len(expected):
+            raise ValueError("missing or invalid metric definition")
+        with archive.extractfile(DEFINITION) as source:
+            if source.read() != expected:
+                raise ValueError("metric definition differs from receiver")
         if name not in names:
             raise ValueError(f"missing {stream} cursor")
         if any(n.startswith(name + "-") for n in names):
             raise ValueError("unexpected SQLite journal in cold cursor snapshot")
         size = archive.getmember(name).size
-        if not 0 < size <= min(CHUNK, scratch):
+        if not 0 < size <= scratch:
             raise ValueError("invalid cursor size or insufficient verification space")
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             cursor = Path(tmp) / "cursor.sqlite"
-            with archive.extractfile(name) as source:
-                cursor.write_bytes(source.read())
+            copy_member(archive, name, cursor)
             try:
-                db = sqlite3.connect(cursor.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-                try:
-                    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                        raise ValueError("cursor integrity check failed")
-                    state = dict(db.execute("SELECT key,ns FROM progress"))
-                finally:
-                    db.close()
+                with closing(sqlite3.connect(cursor.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    progress = check_cursor(db)
             except sqlite3.Error as exc:
                 raise ValueError("unreadable enrollment cursor") from exc
-    first, hour, day = (state.get(k) for k in ("first_hour", "next_hour", "next_day"))
-    if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
-            first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
-        raise ValueError("inconsistent enrollment cursor")
-    return {"first_hour": first, "next_hour": hour, "next_day": day}
+        check_ledger(archive, names, path.parent, scratch)
+    return progress
 
 
 def inspect(path, output=None):
@@ -182,7 +303,7 @@ def receive(directory, budget, source, day, stream):
                 raise
         try:
             count = inspect(candidate)
-            progress = check_cursor(candidate, stream, available)
+            progress = check_candidate(candidate, stream, available)
             final = directory / ("lighthouse-" + day + ".tar")
             candidate.replace(final)
             fsync_directory(directory)
