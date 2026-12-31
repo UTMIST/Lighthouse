@@ -51,6 +51,8 @@ Bootstrap provisions independent named Core admin tokens for the writer, MCP rea
 
 ### Upgrade the ingestion services together
 
+Check the [Misty destination header](../README.md#run-the-local-pilot) and each record’s `traffic` attribute before changing intake. Misty staging requires explicit `synthetic`, and Misty production requires explicit `live`. A missing or mismatched label rejects the whole batch before reservation. Preserve pilot replay on the pilot credentials. Never relabel a synthetic observation for production.
+
 Start with a verified cold backup and the [installation settings](#pin-each-installation) for this project. Pause producers and scheduled backups. Stop the enrolled worker, intake, Collector and writer before updating the checkout. For example, on an existing staging installation run
 
 ```sh

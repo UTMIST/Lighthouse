@@ -114,10 +114,33 @@ class Acceptance(unittest.TestCase):
                 self.assertFalse(self.ledger.pending("raw"))
         self.ledger.reserve(records(envelope([valid]), staging, self.now))
         production = {"producer": "misty", "environment": "production"}
-        self.ledger.reserve([self.row("a", identity=production)])
+        live = (self.now, dict(attrs, traffic="live", event_id="a"))
+        self.ledger.reserve(records(envelope([live]), production, self.now))
         rows = [json.loads(data) for _, _, data in self.ledger.pending("timeline")]
         self.assertCountEqual([(r["producer"], r["environment"], r["traffic"]) for r in rows],
                               [("misty", "staging", "synthetic"), ("misty", "production", "live")])
+
+    def test_misty_production_requires_explicit_live_traffic_for_whole_batch(self):
+        production = {"producer": "misty", "environment": "production"}
+        attrs = dict(event_name="capture.started", operation="recording", component="discord-bot",
+                     producer="other", environment="pilot")
+        valid = (self.now, dict(attrs, traffic="live", event_id="a"))
+        for traffic in (None, "synthetic", "Live", "member", "background"):
+            fields = {} if traffic is None else {"traffic": traffic}
+            with self.subTest(traffic=traffic):
+                batch = envelope([valid, (self.now, dict(attrs, event_id="b", **fields))])
+                with self.assertRaises(BadInput) as error:
+                    self.ledger.reserve(records(batch, production, self.now))
+                self.assertEqual(error.exception.code, 422)
+                self.assertFalse(self.ledger.pending("timeline"))
+                self.assertFalse(self.ledger.pending("raw"))
+        self.ledger.reserve(records(envelope([valid]), production, self.now))
+        for tier in ("raw", "timeline"):
+            row = json.loads(self.ledger.pending(tier)[0][2])
+            self.assertEqual((row["producer"], row["environment"], row["traffic"]),
+                             ("misty", "production", "live"))
+        for scope in (self.identity, dict(production, producer="other")):
+            self.assertEqual(self.row("legacy", identity=scope)[1]["traffic"], "live")
 
     def test_batch_conflict_rolls_back_other_new_records(self):
         self.ledger.reserve([self.row("a")])
