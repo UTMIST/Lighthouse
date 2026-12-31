@@ -144,7 +144,7 @@ class Influx:
         # Bootstrap pre-creates this schema, even before the first receipt.
         # An unavailable column is different from a nullable field on one event.
         needed = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
-                  "event_name", "support_ref", "trace_id", "deployment", "dropped_before"}
+                  "event_name", "operation", "support_ref", "trace_id", "deployment", "dropped_before"}
         if needed - cols:
             raise RuntimeError("unexpected timeline schema, missing " + str(sorted(needed - cols)))
         events = ",".join(string(name) for name in sorted(INTERESTING))
@@ -163,6 +163,13 @@ class Influx:
                 t, event_id = string(last["time"]), string(last["event_id"])
                 cursor = f" AND (time > {t} OR (time = {t} AND event_id > {event_id}))"
             start = stop
+
+    def has_history(self, scope, daily):
+        if self.columns("hourly", "workload_hours"):
+            if self.query("hourly", f"SELECT time FROM workload_hours WHERE {scope} LIMIT 1"):
+                return True
+        return bool(daily and self.columns("daily", "service_days") and
+                    self.query("daily", "SELECT time FROM service_days WHERE producer='misty' LIMIT 1"))
 
     def read_hours(self, start, end, scope, table="workload_hours"):
         if table not in {"workload_hours", "coverage_hours", "late_arrivals"}:

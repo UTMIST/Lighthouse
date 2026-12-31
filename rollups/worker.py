@@ -67,6 +67,38 @@ class Worker:
         self.checkpoint.update(kwargs)
         self.state.commit()
 
+    def expired_owners(self, cutoff):
+        # A legacy cursor contains progress only. Once enrolled, never replace
+        # a missing or truncated evidence table with an empty baseline.
+        if "evidence_count" not in self.checkpoint:
+            self.state.execute("""
+                CREATE TABLE IF NOT EXISTS evidence(
+                    fingerprint BLOB PRIMARY KEY, hour INTEGER NOT NULL, owner BLOB
+                ) WITHOUT ROWID""")
+        elif self.state.execute("SELECT count(*) FROM evidence").fetchone()[0] != self.checkpoint["evidence_count"]:
+            raise RuntimeError("rollup evidence count differs from its checkpoint")
+        return dict(self.state.execute("""
+            SELECT owner, min(hour) FROM evidence WHERE owner IS NOT NULL AND hour<=?
+            GROUP BY owner""", (cutoff,)))
+
+    def check_evidence(self, records, cutoff):
+        # First acceptance is immutable, but delivery can occur in any order.
+        # Set inclusion allows delayed or corrective rows without allowing one
+        # lost receipt to be replaced by another with the same aggregate count.
+        retained = self.state.execute("SELECT fingerprint,hour,owner FROM evidence WHERE hour>?", (cutoff,))
+        for fingerprint, hour, owner in retained:
+            if records.pop(fingerprint, None) != (hour, owner):
+                raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
+        # A date-scoped reference may recur in the last hour of its UTC day.
+        # Retire its ownership as soon as that entire source day ages out.
+        self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<?)",
+                           (cutoff, cutoff // DAY * DAY))
+        self.state.executemany("INSERT INTO evidence VALUES(?,?,?)",
+                               ((key, hour, owner) for key, (hour, owner) in records.items() if hour > cutoff))
+        # Commit before publishing. A lost Core acknowledgement must still
+        # leave the inputs of an ambiguously committed revision protected.
+        self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0])
+
     def publish(self, hour, group, total, deployments, coverage, reason, final):
         fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
         canonical = json.dumps([fields, deployments], sort_keys=True, separators=(",", ":")).encode()
@@ -100,6 +132,8 @@ class Worker:
             first = (since if since is not None else current) // HOUR * HOUR
             if first > current:
                 raise ValueError("enrollment begins in the future")
+            if self.checkpoint or self.store.has_history(self.scope, self.daily):
+                raise RuntimeError("missing enrollment cursor for an existing rollup stream")
             self.save(first_hour=first, next_hour=first, next_day=first // DAY * DAY)
         first, next_hour = self.checkpoint["first_hour"], self.checkpoint["next_hour"]
         if since is not None and since // HOUR * HOUR != first:
@@ -114,9 +148,10 @@ class Worker:
         pending_cutoff = now
         if next_hour + HOUR + CORRECTION <= now:
             pending_cutoff = self.store.drained_through(now)
+        owners = self.expired_owners(now - TIMELINE)
         started = time.monotonic_ns()
         rows = self.store.timeline(max(scan, now - TIMELINE + 1), now + MAX_SOURCE_CLOCK_LEAD + 1, self.scope)
-        cohorts = Cohorts(rows, now)
+        cohorts = Cohorts(rows, now, owners)
         scanned_at = now + (time.monotonic_ns() - started)
         # A delayed job can resume across Core's query file limit using short disjoint ranges.
         groups = {}
@@ -136,6 +171,7 @@ class Worker:
             if (prior["observed"] > len(cohorts.start_evidence[hour]) or
                     prior["coverage_reason"] == "reported_gap" and hour not in cohorts.gaps):
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
+        self.check_evidence(cohorts.evidence, scanned_at - TIMELINE)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
         lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
         next_hour = max(next_hour, earliest_hour)
@@ -187,4 +223,4 @@ class Worker:
                 day += DAY
                 self.save(next_day=day)
         return {"stream": self.tags, "next_hour": iso(next_hour), "next_day": iso(self.checkpoint["next_day"]),
-                "enrolled": iso(first)}
+                "enrolled": iso(first), "evidence_count": self.checkpoint["evidence_count"]}

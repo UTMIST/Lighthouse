@@ -41,10 +41,30 @@ To disable staging, stop the producer’s export, revoke its token with `python3
 
 Bootstrap creates the timeline table and all columns used for correlation and gap detection.
 If any are unavailable the tick fails before publishing counts or advancing the cursor.
-The worker also checks for missing finalized hours inside hourly retention,
-a drop below the number of previously observed start references in a retained hour,
-and disappearing gap reports. A newly discovered earlier start can still move
-a recording between cohorts when the original evidence remains present.
+Each successful scan checkpoints fingerprints of the relevant receipts in the
+stream's SQLite cursor before writing hourly revisions. The worker stops if a
+previously seen receipt changes or disappears while its source hour is fully
+retained. A new receipt can still correct the result, even when delivery is
+out of order. A newly discovered earlier start can move a recording between
+cohorts while preserving the original evidence. Only `operation=recording`
+can establish a recording or its outcome. All Misty operations can report a gap
+through the inclusive deadline for the gap's source hour.
+
+The cursor keeps hashes, source hours and a count, with no plaintext recording
+or trace IDs. Each tick retires fingerprints as their source hours begin to
+expire. Start fingerprints include a hashed reference and stay until the entire
+UTC start day has aged out of the seven-day timeline. This prevents a later
+start for the same reference from counting again after the first expires.
+Budget cursor and backup space for the busiest week plus one day of starts.
+SQLite reuses free pages and may retain its peak file size.
+
+Existing cursors gain fingerprints on their first successful scan. During
+upgrade the worker can check prior start counts, reported gaps and finalized
+hours, but it cannot prove individual receipts already lost before that scan.
+Upgrade with a known-good timeline and back up the cursor with Core. The tick
+reports `evidence_count`. Investigate a failed tick, stale checkpoint or
+unexpected drop in that count. A missing cursor cannot enroll over retained
+hourly or production daily results. Restore the matching checkpoint instead.
 Restore the schema **and its data** before resuming. Recreating an empty table after data
 loss cannot establish coverage. A successful query on an initialized, quiet stream can
 return zero observations. Coverage still requires independent evidence. The worker

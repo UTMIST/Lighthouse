@@ -2,6 +2,8 @@
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 
 SECOND = 10**9
 HOUR = 3600 * SECOND
@@ -47,7 +49,8 @@ class Counts:
 
 
 class Cohorts:
-    def __init__(self, rows, as_of):
+    def __init__(self, rows, as_of, expired_owners=None):
+        self.evidence = {}
         self.starts = {}
         self.start_evidence = defaultdict(set)
         self.late_starts = defaultdict(set)
@@ -63,6 +66,24 @@ class Cohorts:
             event = row["event_name"]
             ref = row.get("support_ref")
             trace = row.get("trace_id")
+            hour = source // HOUR * HOUR
+            timely = accepted <= hour + HOUR + CORRECTION
+            recording = row["operation"] == OPERATION
+            start = recording and event == START
+            gap = event in GAPS or int(row.get("dropped_before") or 0) > 0 or (start and not ref)
+            # Any Misty operation can carry a drop report. Only recording
+            # markers may establish a start, a trace association or an outcome.
+            if timely and gap:
+                self.gaps.add(hour)
+            if not recording and not (timely and gap):
+                continue
+            owner = hashlib.sha256(ref.encode()).digest() if start and ref and timely else None
+            identity = [source, accepted, row["event_id"], row["operation"], event, ref, trace,
+                        row.get("deployment"), row.get("dropped_before")]
+            fingerprint = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).digest()
+            self.evidence[fingerprint] = (hour, owner)
+            if not recording:
+                continue
             if ref and trace:
                 # After two distinct references have arrived, this trace is
                 # ambiguous at every later cutoff. Keep the earliest two even
@@ -71,19 +92,19 @@ class Cohorts:
                 refs[ref] = min(accepted, refs.get(ref, accepted))
                 if len(refs) > 2:
                     del refs[max(refs, key=refs.get)]
-            if event in GAPS or int(row.get("dropped_before") or 0) > 0:
-                self.gaps.add(source // HOUR * HOUR)
             if event == START:
                 if not ref:
-                    self.gaps.add(source // HOUR * HOUR)
                     continue
-                hour = source // HOUR * HOUR
-                if accepted > hour + HOUR + CORRECTION:
+                if not timely:
                     self.late_starts[hour].add(row["event_id"])
                     continue
                 # A correction can move the cohort earlier. The original
                 # observation must still exist until its own retention cutoff.
                 self.start_evidence[hour].add(ref)
+                # Retention can remove the first start while a duplicate is
+                # still visible. Its earlier cohort keeps ownership.
+                if expired_owners and expired_owners.get(owner, hour) < hour:
+                    continue
                 key = (source, row["event_id"], row.get("deployment") or "unknown")
                 if ref not in self.starts or key < self.starts[ref]:
                     self.starts[ref] = key

@@ -42,6 +42,10 @@ class MemoryStore:
     def bounded(self, table, start, end):
         return [v for (ns, _), v in sorted(self.tables.get(table, {}).items()) if start <= ns < end]
 
+    def has_history(self, scope, daily):
+        return (any(in_scope(r, scope) for r in self.tables.get("workload_hours", {}).values()) or
+                daily and bool(self.tables.get("service_days")))
+
     def read_hours(self, start, end, scope, table="workload_hours"):
         return [r for r in self.bounded(table, start, end) if in_scope(r, scope)]
 
@@ -50,10 +54,10 @@ class MemoryStore:
 
 
 def event(ref, name, source, arrived=None, deployment="first", traffic="live", trace=None, id=None,
-          producer="misty", environment=None):
+          producer="misty", environment=None, operation="recording"):
     environment = environment or ("pilot" if traffic == "synthetic" else "production")
     return dict(support_ref=ref, trace_id=trace or ref, event_id=id or str((ref, name, source)), event_name=name,
-                deployment=deployment, time=iso(source), accepted_ns=source if arrived is None else arrived,
+                deployment=deployment, operation=operation, time=iso(source), accepted_ns=source if arrived is None else arrived,
                 producer=producer, environment=environment, traffic=traffic)
 
 
@@ -133,6 +137,91 @@ class RollupTest(unittest.TestCase):
         self.assertEqual((total["observed"], total["affected"], total["coverage_reason"]),
                          (1, 1, "inputs_expired"))
 
+    def test_missing_outcome_or_substituted_reference_cannot_finalize_or_advance(self):
+        events = [event("r", "capture.started", self.hour, trace="t"),
+                  event(None, "capture.voice_lost", self.hour + HOUR, trace="t"),
+                  event(None, "capture.drained", self.hour + HOUR + 1, trace="t")]
+        self.store.events = events
+        self.tick(self.deadline - 1)
+        original = self.latest(self.hour)
+        self.assertEqual(original["affected"], 1)
+        with state_db(self.temp.name, "production") as db:
+            progress = dict(db.execute("SELECT * FROM progress"))
+        for changed in ([events[0], events[2]], [events[0], events[1]],
+                        [dict(events[0], support_ref="other"), *events[1:]],
+                        [events[0], dict(events[1], trace_id="changed"), events[2]]):
+            self.store.events = changed
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, "retained timeline evidence"):
+                self.tick(self.deadline)
+            self.assertEqual(self.latest(self.hour), original)
+            self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+            with state_db(self.temp.name, "production") as db:
+                self.assertEqual(dict(db.execute("SELECT * FROM progress")), progress)
+        # Deliveries with an older first-acceptance time may appear out of order.
+        self.store.events = events + [event("second", "capture.started", self.hour + 1)]
+        self.tick(self.deadline)
+        row, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((row["observed"], row["affected"]), (2, 1))
+
+    def test_ambiguous_publish_does_not_forget_the_retained_inputs(self):
+        self.store.events = [event("r", "capture.started", self.hour)]
+        with patch.object(self.store, "write", side_effect=OSError), self.assertRaises(OSError):
+            self.tick(self.deadline - 1)
+        self.store.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "retained timeline evidence"):
+            self.tick(self.deadline)
+        self.assertFalse(self.store.tables)
+
+    def test_expired_earliest_start_keeps_ownership_through_last_hour_of_utc_day(self):
+        ref = "2026-02-28-" + "2" * 16
+        self.store.events = [event(ref, "capture.started", self.day + 1),
+                             event(ref, "capture.started", self.hour, deployment="retry"),
+                             event(None, "capture.voice_lost", self.hour + 1, trace=ref)]
+        self.tick(self.deadline - HOUR // 4)
+        self.assertEqual(self.latest(self.day)["affected"], 1)
+        self.assertEqual(self.latest(self.hour)["observed"], 0)
+        self.tick(self.deadline + HOUR // 4)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((daily["observed"], daily["affected"]), (1, 1))
+        self.assertEqual(self.latest(self.hour)["observed"], 0)
+        result = self.tick(self.day + TIMELINE + DAY)
+        self.assertEqual(result["evidence_count"], 0)
+
+    def test_late_gaps_never_override_coverage_and_other_operations_cannot_create_work(self):
+        tags = dict(producer="misty", environment="production", traffic="live")
+        proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)
+        for h in (self.hour, self.hour - HOUR):
+            self.store.write("hourly", [Point("coverage_hours", tags, proof, h)])
+        self.store.events = [
+            event("valid", "capture.started", self.hour),
+            event("valid", "capture.voice_lost", self.hour + 1, operation="auth"),
+            event("wrong", "capture.started", self.hour, operation="answer"),
+            event(None, "telemetry.dropped", self.hour, self.deadline + 1),
+            event(None, "capture.started", self.hour, self.deadline + 1),
+            dict(event(None, "admitted", self.hour, self.deadline + 1, operation="auth"), dropped_before=1),
+            event(None, "telemetry.export_failed", self.hour - HOUR, self.deadline - HOUR),
+        ]
+        self.tick(self.deadline + 2)
+        row = self.latest(self.hour)
+        self.assertEqual((row["observed"], row["affected"], row["unknown_outcome"]), (1, 0, 1))
+        self.assertEqual(row["coverage_reason"], "verified")
+        self.assertEqual(self.latest(self.hour - HOUR)["coverage_reason"], "reported_gap")
+
+    def test_legacy_cursor_gains_proofs_and_missing_state_cannot_reenroll_over_history(self):
+        with state_db(self.temp.name, "production") as db:
+            db.executemany("INSERT INTO progress VALUES(?,?)",
+                           [(key, self.day) for key in ("first_hour", "next_hour", "next_day")])
+        self.store.events = [event("r", "capture.started", self.hour)]
+        self.assertEqual(self.tick(self.deadline - 1)["evidence_count"], 1)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DELETE FROM evidence")
+        with self.assertRaisesRegex(RuntimeError, "evidence count"):
+            self.tick(self.deadline)
+        with tempfile.TemporaryDirectory() as tmp, state_db(tmp, "production") as db:
+            with self.assertRaisesRegex(RuntimeError, "missing enrollment"):
+                Worker(self.store, db, "production", "live").tick(self.deadline)
+            self.assertEqual(db.execute("SELECT count(*) FROM progress").fetchone(), (0,))
+
     def test_earlier_start_can_move_cohort_without_invalidating_original_evidence(self):
         self.store.events = [event("r", "capture.started", self.hour)]
         self.tick(self.deadline - 2 * HOUR)
@@ -162,7 +251,7 @@ class RollupTest(unittest.TestCase):
     def test_empty_initialized_timeline_is_a_valid_result(self):
         reader = Influx.__new__(Influx)
         columns = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
-                   "event_name", "support_ref", "trace_id", "deployment", "dropped_before"}
+                   "event_name", "operation", "support_ref", "trace_id", "deployment", "dropped_before"}
         with patch.object(reader, "columns", return_value=columns), \
              patch.object(reader, "query", return_value=[]) as query, \
              patch.object(self.store, "timeline", reader.timeline):
