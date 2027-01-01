@@ -187,6 +187,23 @@ class RollupTest(unittest.TestCase):
         result = self.tick(self.day + TIMELINE + DAY)
         self.assertEqual(result["evidence_count"], 0)
 
+    def test_first_scan_during_partial_expiry_keeps_the_visible_start_owner(self):
+        ref = "2026-02-28-" + "3" * 16
+        self.store.events = [event(ref, "capture.started", self.day + HOUR // 2),
+                             event(ref, "capture.started", self.hour, deployment="retry"),
+                             event(None, "capture.voice_lost", self.hour + 1, trace=ref)]
+        # At first recovery, half past midnight still falls within retention.
+        # A pending write keeps the last hour open past the first start's expiry.
+        self.store.pending = self.deadline
+        self.tick(self.deadline + HOUR // 4)
+        self.assertEqual(self.latest(self.day)["observed"], 1)
+        self.assertFalse(self.latest(self.hour)["final"])
+        self.store.pending = None
+        self.tick(self.deadline + HOUR)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((daily["observed"], daily["affected"]), (1, 1))
+        self.assertTrue(daily["partial"])
+
     def test_late_gaps_never_override_coverage_and_other_operations_cannot_create_work(self):
         tags = dict(producer="misty", environment="production", traffic="live")
         proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)

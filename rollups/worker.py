@@ -139,10 +139,14 @@ class Worker:
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
         # A date-scoped reference may recur in the last hour of its UTC day.
         # Retire its ownership as soon as that entire source day ages out.
+        day = cutoff // DAY * DAY
         self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<?)",
-                           (cutoff, cutoff // DAY * DAY))
-        self.state.executemany("INSERT INTO evidence VALUES(?,?,?)",
-                               ((key, hour, owner) for key, (hour, owner) in records.items() if hour > cutoff))
+                           (cutoff, day))
+        # A delayed first scan can still see the tail of the expiring hour.
+        # Keep any visible owners even if that hour can no longer be verified.
+        self.state.executemany("INSERT INTO evidence VALUES(?,?,?) ON CONFLICT(fingerprint) DO NOTHING",
+                               ((key, hour, owner) for key, (hour, owner) in records.items()
+                                if hour > cutoff or (owner is not None and hour >= day)))
         # Commit before publishing. A lost Core acknowledgement must still
         # leave the inputs of an ambiguously committed revision protected.
         self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0])
