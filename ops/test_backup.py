@@ -130,6 +130,7 @@ class RotationTest(unittest.TestCase):
                 result = receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
                 restored = Path(tmp) / "recovered"
                 restore(dest / result["latest"], restored)
+                self.assertFalse((restored / (LEDGER + "-shm")).exists())
                 recovered = Ledger(restored / LEDGER)
                 try:
                     for tier in ("raw", "timeline"):
@@ -161,6 +162,44 @@ class RotationTest(unittest.TestCase):
                 self.assertEqual([p.name for p in dest.glob("*.tar")], [result["latest"]])
             finally:
                 ledger.db.close()
+
+    def test_empty_persistent_wal_requires_a_complete_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            active = Path(tmp) / "active"
+            ledger = Ledger(active)
+            try:
+                ledger.pressure(90)
+                busy, frames, copied = ledger.db.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
+                self.assertEqual((busy, copied), (0, frames))
+                self.assertGreater(frames, 0)
+                # Reproduce a persistent-WAL close on builds which normally
+                # unlink both sidecars. Only truncate the disposable copy.
+                shutil.copyfile(active, src / LEDGER)
+                header = Path(str(active) + "-shm").read_bytes()
+                index = src / (LEDGER + "-shm")
+                index.write_bytes(header)
+                (src / (LEDGER + "-wal")).write_bytes(b"")
+            finally:
+                ledger.db.close()
+            result = receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+            restored = Path(tmp) / "recovered"
+            restored_count = restore(dest / result["latest"], restored)["restored_files"]
+            self.assertEqual(restored_count, result["verified_files"] - 1)
+            self.assertFalse((restored / (LEDGER + "-shm")).exists())
+            recovered = Ledger(restored / LEDGER)
+            try:
+                self.assertEqual(recovered.pressure(75), "paused")
+            finally:
+                recovered.db.close()
+            for offset in (48, 96):
+                invalid = bytearray(header)
+                invalid[offset] ^= 1
+                index.write_bytes(invalid)
+                with self.assertRaisesRegex(ValueError, "ledger WAL"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            self.assertEqual([p.name for p in dest.glob("*.tar")], [result["latest"]])
 
     def test_reused_wal_and_legacy_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:

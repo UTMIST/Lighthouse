@@ -91,11 +91,19 @@ def check_wal(db, path, archive, names):
         # SQLite's wal-index header records iVersion and mxFrame in the
         # source machine's byte order. Never install this transient index.
         with archive.extractfile(LEDGER + "-shm") as source:
-            header = source.read(48)
+            header = source.read(100)
         order = "little" if int.from_bytes(header[:4], "little") == WAL_INDEX_VERSION else "big"
-        if (len(header) != 48 or int.from_bytes(header[:4], order) != WAL_INDEX_VERSION or
-                int.from_bytes(header[16:20], order) != frames):
-            raise ValueError("intake ledger WAL disagrees with its cold index")
+        if (len(header) != 100 or int.from_bytes(header[:4], order) != WAL_INDEX_VERSION or
+                header[12] != 1 or header[:48] != header[48:96]):
+            raise ValueError("invalid intake ledger WAL index")
+        indexed = int.from_bytes(header[16:20], order)
+        if indexed != frames:
+            # Persistent-WAL builds can truncate the WAL on clean close and
+            # leave both index headers intact. Require every frame to have
+            # reached the main database (nBackfill) and its page count to match.
+            if (frames or path.stat().st_size or indexed != int.from_bytes(header[96:100], order) or
+                    db.execute("PRAGMA page_count").fetchone()[0] != int.from_bytes(header[20:24], order)):
+                raise ValueError("intake ledger WAL disagrees with its cold index")
     if path.stat().st_size:
         page_size, = db.execute("PRAGMA page_size").fetchone()
         end = 32 + frames * (24 + page_size)
@@ -326,6 +334,12 @@ def restore(archive, destination):
         for part in PARTS:
             (target / part).mkdir(mode=0o700)
         count = inspect(archive, target)
+        # Match verification. Let SQLite rebuild its machine-local WAL index
+        # from the restored database and WAL on the first writable open.
+        index = target / (LEDGER + "-shm")
+        if index.exists():
+            index.unlink()
+            count -= 1
         # Core's pinned image runs as uid 1500. Restore into a private staging tree.
         if sys.platform.startswith("linux") and os.geteuid() == 0:
             core = target / "core"
