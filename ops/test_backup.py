@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import shutil
 import sqlite3
@@ -113,6 +114,35 @@ class RotationTest(unittest.TestCase):
             finally:
                 ledger.db.close()
             self.assertEqual({p.name: p.read_bytes() for p in dest.glob("*.tar")}, retained)
+
+    def test_pending_payloads_must_match_the_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            ledger = Ledger(src / LEDGER)
+            try:
+                ledger.reserve([(ledger.clock(), dict(producer="misty", environment="pilot", traffic="synthetic",
+                                                     event_id="retry", event_name="start", elapsed_ms=14,
+                                                     component="test", operation="check"))])
+                raw, timeline = ledger.db.execute("SELECT raw,timeline FROM observations").fetchone()
+                # Either tier can be acknowledged first. The compact tier omits
+                # elapsed_ms, so its identity survives without the full digest.
+                def set_pending(full, compact):
+                    with ledger.db:
+                        ledger.db.execute("UPDATE observations SET raw=?, timeline=?", (full, compact))
+
+                for pair in ((raw, timeline), (None, timeline), (raw, None)):
+                    set_pending(*pair)
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                for full, compact in ((json.dumps(dict(json.loads(raw), operation="other")), None),
+                                      (None, json.dumps(dict(json.loads(timeline), event_id="other"))),
+                                      (raw, json.dumps(dict(json.loads(timeline), operation="other")))):
+                    set_pending(full, compact)
+                    with self.assertRaisesRegex(ValueError, "ledger outbox"):
+                        receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            finally:
+                ledger.db.close()
+            self.assertEqual([p.name for p in dest.glob("*.tar")], ["lighthouse-2026-01-01.tar"])
 
     def test_checks_committed_wal_state_and_restores_pending_observations(self):
         with tempfile.TemporaryDirectory() as tmp:

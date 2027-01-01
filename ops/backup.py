@@ -121,6 +121,23 @@ def check_wal(db, path, archive, names):
                 raise ValueError("incomplete intake ledger WAL tail")
 
 
+def pending_fields(pending, accepted, identity):
+    if pending is None:
+        return None
+    try:
+        fields = json.loads(pending)
+    except ValueError as exc:
+        raise ValueError("invalid intake ledger outbox JSON") from exc
+    required = ("producer", "environment", "event_id", "component", "operation", "event_name")
+    if (not isinstance(fields, dict) or fields.pop("accepted_ns", None) != accepted or
+            any(not isinstance(fields.get(key), str) or not fields[key] for key in required)):
+        raise ValueError("invalid intake ledger outbox record")
+    key = [fields[k] for k in ("producer", "environment", "event_id")]
+    if hashlib.sha256(json.dumps(key).encode()).digest() != identity:
+        raise ValueError("intake ledger outbox identity mismatch")
+    return fields
+
+
 def check_observations(db):
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
     paused = db.execute("SELECT paused FROM pressure LIMIT 2").fetchall()
@@ -138,20 +155,19 @@ def check_observations(db):
     if db.execute(f"SELECT 1 FROM observations WHERE {invalid} LIMIT 1").fetchone():
         raise ValueError("invalid intake ledger observation")
     # SQLite integrity_check cannot detect an unreadable pending delivery.
-    for accepted, raw, timeline in db.execute("""
-            SELECT accepted_ns,raw,timeline FROM observations
+    for identity, digest, stamp, accepted, raw, timeline in db.execute("""
+            SELECT identity,digest,source_ns,accepted_ns,raw,timeline FROM observations
             WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
-        for pending in (raw, timeline):
-            if pending is None:
-                continue
-            try:
-                fields = json.loads(pending)
-            except ValueError as exc:
-                raise ValueError("invalid intake ledger outbox JSON") from exc
-            required = ("producer", "environment", "event_id", "component", "operation", "event_name")
-            if (not isinstance(fields, dict) or fields.get("accepted_ns") != accepted or
-                    any(not isinstance(fields.get(key), str) or not fields[key] for key in required)):
-                raise ValueError("invalid intake ledger outbox record")
+        full = pending_fields(raw, accepted, identity)
+        compact = pending_fields(timeline, accepted, identity)
+        # Both ledger versions hash the original observation before adding
+        # accepted_ns. A compact payload alone cannot reproduce that digest.
+        if full is not None:
+            wire = json.dumps([stamp, full], sort_keys=True, separators=(",", ":"))
+            if hashlib.sha256(wire.encode()).digest() != digest:
+                raise ValueError("intake ledger outbox digest mismatch")
+            if compact is not None and any(k not in full or full[k] != v for k, v in compact.items()):
+                raise ValueError("intake ledger outbox tiers disagree")
 
 
 def check_ledger(archive, names, directory, scratch):
