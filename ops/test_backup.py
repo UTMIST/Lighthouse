@@ -206,6 +206,7 @@ class RotationTest(unittest.TestCase):
                               event_name="admitted", dropped_before=2, elapsed_ms=4)
                 keys = ledger.reserve([(now, fields)])
                 ledger.delivered("raw", keys)
+                ledger.db.execute("DROP INDEX orphan_timeline")
                 ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                 data, = ledger.db.execute("SELECT timeline FROM observations").fetchone()
                 original = json.loads(data)
@@ -430,6 +431,7 @@ class RotationTest(unittest.TestCase):
                 for i in range(300):
                     ledger.pressure(10 if i % 2 else 90)
                 receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                ledger.db.execute("DROP INDEX orphan_timeline")
                 ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                 ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
             finally:
@@ -456,6 +458,7 @@ class RotationTest(unittest.TestCase):
                         if Path(str(active) + "-wal").stat().st_size > limit:
                             break
                     if mib == 4:
+                        ledger.db.execute("DROP INDEX orphan_timeline")
                         ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                         ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
                     # SQLite reuses a checkpointed WAL, cutting the stale

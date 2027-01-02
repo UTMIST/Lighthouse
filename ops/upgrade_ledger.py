@@ -33,6 +33,9 @@ def upgrade(path, *, legacy_columns=False):
             with db:
                 db.execute("BEGIN EXCLUSIVE")
                 if "timeline_digest" in columns:
+                    if db.execute("SELECT 1 FROM observations WHERE timeline IS NULL AND timeline_digest!=X'' LIMIT 1").fetchone():
+                        raise ValueError("missing timeline payload, recover the ledger before rollback")
+                    db.execute("DROP INDEX IF EXISTS orphan_timeline")
                     db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                 if "timeline_required" in columns:
                     db.execute("ALTER TABLE observations DROP COLUMN timeline_required")

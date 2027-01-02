@@ -170,6 +170,28 @@ class Delivery(unittest.TestCase):
             export.assert_called_once()
             self.assertEqual(export.call_args.args[0], TIER_URLS["raw"])
 
+    def test_missing_timeline_with_outstanding_checksum_cannot_confirm_or_drain(self):
+        ledger = self.app.ledger
+        keys = ledger.reserve(self.rows)
+        ledger.delivered("raw", keys)
+        with ledger.db as db:
+            db.execute("UPDATE observations SET timeline=NULL")
+        db.close()
+        self.reopen()
+        ledger = self.app.ledger
+        expected = {"pending": 1, "oldest_pending_ns": self.now}
+        self.assertEqual(ledger.drain(self.now - 1)["pending"], 0)
+        self.assertEqual(ledger.drain(self.now), expected)
+        with patch("server.send") as export, self.assertRaises(OutboxCorruption):
+            self.app.deliver(self.rows)
+        export.assert_not_called()
+        self.now += 7 * DAY
+        ledger.clean()
+        self.assertEqual(ledger.drain(self.now), expected)
+        self.now += 7 * DAY
+        ledger.clean()
+        self.assertEqual(ledger.drain(self.now)["pending"], 0)
+
     def test_background_retry_passes_corruption_without_confirming_it(self):
         ledger = self.app.ledger
         for size in (1, MAX_RECORDS):
@@ -228,6 +250,7 @@ class Delivery(unittest.TestCase):
         keys = ledger.reserve([(self.now, dict(fields, event_id=key, elapsed_ms=5))
                                for key in ("acked", "expired")])
         with ledger.db as db:
+            db.execute("DROP INDEX orphan_timeline")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
             db.execute("UPDATE observations SET timeline=replace(timeline,'capture.started','capture.drained')")
@@ -255,6 +278,7 @@ class Delivery(unittest.TestCase):
         keys = ledger.reserve([(self.now, dict(fields, event_id=key, elapsed_ms=42))
                                for key in ("good", "changed", "unproven")])
         with ledger.db as db:
+            db.execute("DROP INDEX orphan_timeline")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
             # For changed, the raw copy of a shared field is damaged.
             # For unproven, the original digest cannot verify either copy.
@@ -282,6 +306,7 @@ class Delivery(unittest.TestCase):
         ledger = self.app.ledger
         ledger.reserve(self.rows)
         with ledger.db as db:
+            db.execute("DROP INDEX orphan_timeline")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
             db.execute("UPDATE observations SET raw='{'")
         db.close()
@@ -297,6 +322,7 @@ class Delivery(unittest.TestCase):
         keys = ledger.reserve(self.rows)
         ledger.delivered("raw", keys)
         with ledger.db as db:
+            db.execute("DROP INDEX orphan_timeline")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
         db.close()
         self.reopen()
@@ -318,6 +344,7 @@ class Delivery(unittest.TestCase):
                                                   ("production", "synthetic"), ("other", "live"))])
         ledger.delivered("raw", keys[3:])
         with ledger.db as db:
+            db.execute("DROP INDEX orphan_timeline")
             db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
             db.execute("UPDATE observations SET timeline=replace(timeline,'capture.started','admitted') "
                        "WHERE identity=?", (keys[3],))

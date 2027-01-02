@@ -92,6 +92,10 @@ class Ledger:
             # Empty bytes mark pre-upgrade records. Validate legacy pairs
             # lazily against the original digest to avoid a boot-time rewrite.
             self.db.execute("ALTER TABLE observations ADD COLUMN timeline_digest BLOB DEFAULT X''")
+        # Delivery clears payload and checksum together. A surviving checksum
+        # is evidence of loss, even when the payload can no longer be sent.
+        self.db.execute("""CREATE INDEX IF NOT EXISTS orphan_timeline ON observations(accepted_ns)
+                           WHERE timeline IS NULL AND timeline_digest!=X''""")
         self.incremental = self.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         if not self.incremental:
             print("Legacy intake ledger cannot reclaim free pages. Schedule the offline ledger upgrade.",
@@ -107,7 +111,7 @@ class Ledger:
                 digest = observation_digest(stamp, fields)
                 key = observation_identity(fields)
                 prior = self.db.execute("""
-                    SELECT digest,timeline_required,timeline IS NOT NULL,accepted_ns
+                    SELECT digest,timeline_required,timeline IS NOT NULL,accepted_ns,timeline_digest
                     FROM observations WHERE identity=?
                 """, (key,)).fetchone()
                 if prior and prior[0] != digest:
@@ -116,7 +120,9 @@ class Ledger:
                     # Pre-upgrade rows lack a tier bit. A surviving outbox, an
                     # original timeline name or acceptance after raw expiry is
                     # evidence. The expanded Misty allowlist alone is not.
-                    _, required, pending, accepted = prior
+                    _, required, pending, accepted, checksum = prior
+                    if not pending and checksum not in (None, b""):
+                        raise OutboxCorruption("missing timeline payload")
                     if required is None and (pending or fields["event_name"] in TIMELINE_NAMES or
                                              stamp <= accepted - RAW_WINDOW):
                         required = 1
@@ -189,6 +195,7 @@ class Ledger:
         # Cleanup can race with export. Conservatively refuse a request that
         # crossed the raw cutoff even when cleanup has already nulled its row.
         query = ("SELECT count(*) FROM observations WHERE missed=0 AND timeline IS NULL "
+                 "AND (timeline_digest IS NULL OR timeline_digest=X'') "
                  "AND source_ns>? AND ((source_ns<=? AND timeline_required=1) OR (source_ns>? AND raw IS NULL)) "
                  "AND identity IN (" + ",".join("?" for _ in keys) + ")")
         with self.lock:
@@ -212,11 +219,13 @@ class Ledger:
                     # Keep missed deliveries blocking finalization through the recovery margin.
                     timeline = self.db.execute("""
                         UPDATE observations SET timeline=NULL,timeline_digest=NULL,missed=1 WHERE rowid IN (
-                          SELECT rowid FROM observations WHERE source_ns<=? AND timeline IS NOT NULL LIMIT ?)
+                          SELECT rowid FROM observations WHERE source_ns<=?
+                          AND (timeline IS NOT NULL OR timeline_digest!=X'') LIMIT ?)
                     """, (now - TIMELINE_WINDOW, CLEAN_BATCH))
                     expired = self.db.execute("""
                         DELETE FROM observations WHERE rowid IN (
                           SELECT rowid FROM observations WHERE source_ns<=? AND raw IS NULL AND timeline IS NULL
+                          AND (timeline_digest IS NULL OR timeline_digest=X'')
                           AND (missed=0 OR accepted_ns<=?) LIMIT ?)
                     """, (now - TIMELINE_WINDOW, now - 2 * TIMELINE_WINDOW, CLEAN_BATCH))
                 if max(raw.rowcount, timeline.rowcount, expired.rowcount) < CLEAN_BATCH:
@@ -230,8 +239,13 @@ class Ledger:
     def drain(self, through):
         with self.lock:
             count, oldest = self.db.execute("""
-                SELECT count(*),min(accepted_ns) FROM observations
-                WHERE accepted_ns<=? AND (timeline IS NOT NULL OR missed=1)""", (through,)).fetchone()
+                SELECT count(*),min(accepted_ns) FROM (
+                    SELECT accepted_ns FROM observations
+                    WHERE accepted_ns<=? AND (timeline IS NOT NULL OR missed=1)
+                    UNION ALL
+                    SELECT accepted_ns FROM observations
+                    WHERE accepted_ns<=? AND timeline IS NULL AND timeline_digest!=X'' AND missed=0
+                )""", (through, through)).fetchone()
         return {"pending": count, "oldest_pending_ns": oldest}
 
     def pressure(self, percent):

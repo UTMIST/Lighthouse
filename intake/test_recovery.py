@@ -78,6 +78,16 @@ class Recovery(unittest.TestCase):
         finally:
             ledger.db.set_progress_handler(None, 0)
 
+    def test_rollback_cannot_erase_proof_of_a_missing_compact_delivery(self):
+        ledger = self.open()
+        ledger.reserve([self.row("orphan")])
+        with ledger.db as db:
+            db.execute("UPDATE observations SET timeline=NULL")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "missing timeline"):
+            upgrade(self.path, legacy_columns=True)
+        self.assertEqual(self.open().drain(self.now)["pending"], 1)
+
     def test_rollback_preserves_outbox_allows_old_insert_and_reopens(self):
         ledger = self.open()
         ledger.reserve([self.row("pending")])
@@ -100,6 +110,7 @@ class Recovery(unittest.TestCase):
         ledger = self.open()
         ledger.reserve([self.row("old")])
         pending = ledger.pending("timeline")
+        ledger.db.execute("DROP INDEX orphan_timeline")
         ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
         ledger.db.close()
         ledger = self.open()
