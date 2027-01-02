@@ -106,19 +106,23 @@ def check_wal(db, path, archive, names):
                 raise ValueError("intake ledger WAL disagrees with its cold index")
     if path.stat().st_size:
         page_size, = db.execute("PRAGMA page_size").fetchone()
-        end = 32 + frames * (24 + page_size)
-        if not frames or end > path.stat().st_size:
+        frame_size = 24 + page_size
+        end = 32 + frames * frame_size
+        size = path.stat().st_size
+        if not frames or end > size:
             raise ValueError("unreadable intake ledger WAL")
-        if end < path.stat().st_size:
-            # SQLite can reuse a large WAL. Only an older generation's
-            # unused tail (different salt) is safe to ignore.
+        if end < size:
+            # A reused WAL can retain frames from older generations. One
+            # damaged frame can also end SQLite recovery before later commits.
+            # Check the salt of every remaining frame, even without an index.
             with path.open("rb") as wal:
                 wal.seek(16)
                 salt = wal.read(8)
-                wal.seek(end + 8)
-                tail = wal.read(8)
-            if len(tail) != 8 or tail == salt:
-                raise ValueError("incomplete intake ledger WAL tail")
+                for offset in range(end, size, frame_size):
+                    wal.seek(offset + 8)
+                    tail = wal.read(8)
+                    if len(tail) != 8 or tail == salt:
+                        raise ValueError("incomplete intake ledger WAL tail")
 
 
 def pending_fields(pending, accepted, identity):

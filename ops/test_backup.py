@@ -202,6 +202,41 @@ class RotationTest(unittest.TestCase):
             finally:
                 ledger.db.close()
 
+    def test_wal_without_index_cannot_hide_a_later_transaction_behind_one_bad_salt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            active = Path(tmp) / "active"
+            wal = Path(str(active) + "-wal")
+            ledger = Ledger(active)
+            try:
+                ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                for key in ("first", "second"):
+                    ledger.reserve([(ledger.clock(), dict(producer="misty", environment="staging",
+                                                          traffic="synthetic", event_id=key, event_name="start",
+                                                          component="test", operation="check"))])
+                    if key == "first":
+                        boundary = wal.stat().st_size
+                frame = 24 + ledger.db.execute("PRAGMA page_size").fetchone()[0]
+                shutil.copyfile(active, src / LEDGER)
+                data = bytearray(wal.read_bytes())
+            finally:
+                ledger.db.close()
+            # No shared-memory index. SQLite silently reverts to the first
+            # commit if one salt in the second transaction is damaged.
+            target = src / (LEDGER + "-wal")
+            target.write_bytes(data)
+            for day in ("2026-01-01", "2026-01-02"):
+                receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+            retained = {p.name: p.read_bytes() for p in dest.glob("*.tar")}
+            data[boundary + 8] ^= 1
+            self.assertEqual(data[boundary + frame + 8:boundary + frame + 16], data[16:24])
+            target.write_bytes(data)
+            for day in ("2026-01-02", "2026-01-03"):
+                with self.assertRaisesRegex(ValueError, "ledger WAL tail"):
+                    receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+            self.assertEqual({p.name: p.read_bytes() for p in dest.glob("*.tar")}, retained)
+
     def test_empty_persistent_wal_requires_a_complete_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)
