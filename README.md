@@ -67,6 +67,24 @@ python3 ops/backup.py restore /path/to/lighthouse-YYYY-MM-DD.tar /path/to/new-re
 python3 -m ops.restore_check
 ```
 
+## Continuous integration
+
+[Lighthouse CI](.github/workflows/ci.yml) runs on pull requests to any branch,
+merge queues and pushes to `main`. The unit tests, Compose pilot and storage
+checks run independently on fresh Linux runners. The pilot checks authenticated
+intake, duplicate delivery and read-only MCP queries. Storage tests boot a
+restored Core instance, check expiry and exercise disk pressure.
+
+The nightly run at 05:23 UTC also waits for timeline data to expire, verifies
+archived counts and runs the [recording outage](pilot/misty_outage.py) and
+[login](gateway/README.md) simulations against their pinned public Misty
+revisions. Select **Actions → Lighthouse CI → Run workflow** to run the full
+suite on demand.
+
+The jobs use synthetic traffic and disposable credentials. For local runs,
+use a fresh checkout and a separate Compose project. The workflow tears down
+its project volumes even when a check fails.
+
 ## Verification commands
 
 | Command | Evidence |
