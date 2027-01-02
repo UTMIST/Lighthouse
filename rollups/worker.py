@@ -124,9 +124,10 @@ class Worker:
             ((hour, int(revision), bytes.fromhex(digest)) for hour, revision, digest in rows))
 
     def check_history(self, groups, read_start, cohorts, scan):
-        # A progress-only or evidence-only cursor acquires both tables on the
+        # A progress-only or evidence-only cursor acquires history tables on the
         # first scan. Never silently rebuild a missing checkpoint thereafter.
         if (("head_count" in self.checkpoint) != ("trace_count" in self.checkpoint) or
+                "late_count" in self.checkpoint and "head_count" not in self.checkpoint or
                 "head_count" in self.checkpoint and "evidence_count" not in self.checkpoint):
             raise RuntimeError("incomplete rollup history checkpoint")
         if "head_count" not in self.checkpoint:
@@ -135,9 +136,15 @@ class Worker:
             self.state.execute("""CREATE TABLE IF NOT EXISTS trace_refs(
                 trace BLOB NOT NULL, ref BLOB NOT NULL, accepted_ns INTEGER NOT NULL,
                 hour INTEGER NOT NULL, PRIMARY KEY(trace,ref)) WITHOUT ROWID""")
+        if "late_count" not in self.checkpoint:
+            self.state.execute("""CREATE TABLE IF NOT EXISTS late_ids(
+                hour INTEGER NOT NULL, event BLOB NOT NULL, PRIMARY KEY(hour,event)) WITHOUT ROWID""")
         head_count, = self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()
         trace_count, = self.state.execute("SELECT count(*) FROM trace_refs").fetchone()
-        if head_count != self.checkpoint.get("head_count", 0) or trace_count != self.checkpoint.get("trace_count", 0):
+        late_count, = self.state.execute("SELECT count(*) FROM late_ids").fetchone()
+        if (head_count != self.checkpoint.get("head_count", 0) or
+                trace_count != self.checkpoint.get("trace_count", 0) or
+                late_count != self.checkpoint.get("late_count", 0)):
             raise RuntimeError("rollup history differs from its checkpoint")
         # A higher complete revision can be the result of a lost write
         # acknowledgement. An older or changed one cannot prove prior counts.
@@ -223,12 +230,40 @@ class Worker:
                                ((key, hour, owner) for key, (hour, owner) in records.items()
                                 if hour > cutoff or (owner is not None and hour >= day and
                                                      (hour not in frozen or legacy and frozen[hour]))))
+        return owners
+
+    def checkpoint_scan(self, results, earliest_hour):
+        # The visible slice can lose one late receipt while gaining another.
+        # Keep the union for each cohort up to the hourly retention limit,
+        # even if Core repeatedly fails to acknowledge a diagnostic write.
+        self.state.execute("DELETE FROM late_ids WHERE hour<?", (earliest_hour,))
+        self.state.executemany("INSERT OR IGNORE INTO late_ids VALUES(?,?)",
+                               ((hour, hashlib.sha256(event.encode()).digest())
+                                for hour, (_, _, late) in results.items() for event in late))
+        counts = dict(self.state.execute("SELECT hour,count(*) FROM late_ids GROUP BY hour"))
         # Commit before publishing. A lost Core acknowledgement must still
         # leave the inputs of an ambiguously committed revision protected.
         self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0],
                   trace_count=self.state.execute("SELECT count(*) FROM trace_refs").fetchone()[0],
-                  head_count=self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()[0])
-        return owners
+                  head_count=self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()[0],
+                  late_count=sum(counts.values()))
+        return counts
+
+    def publish_late(self, counts, scan):
+        if not counts:
+            return
+        # Retry even when the timeline has expired. A legacy count may
+        # include IDs already expired at upgrade, so keep it as a floor.
+        scope = self.scope + " AND metric=" + string(VERSION) + " AND operation=" + string(OPERATION)
+        rows = self.store.read_hours(min(counts), max(counts) + HOUR, scope, "late_arrivals")
+        published = {timestamp(row["time"]): row["late_count"] for row in rows}
+        points = [Point("late_arrivals", self.metric_tags, {"late_count": count}, hour)
+                  for hour, count in counts.items() if count > published.get(hour, 0)]
+        if points:
+            self.store.write("hourly", points)
+        if min(counts) < scan:
+            self.state.execute("DELETE FROM late_ids WHERE hour<?", (scan,))
+            self.save(late_count=sum(count for hour, count in counts.items() if hour >= scan))
 
     def publish(self, hour, group, total, deployments, coverage, reason, final):
         fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
@@ -345,18 +380,18 @@ class Worker:
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
         cutoff = scanned_at - TIMELINE
         frozen = {h: total_row(group)["observed"] for h, group in groups.items() if h <= cutoff}
+        next_hour = max(next_hour, earliest_hour)
+        hours = range(max(earliest_hour, min(scan, next_hour)), current, HOUR)
         with self.state:
             self.check_history(groups, read_start, cohorts, scan)
             owners = self.check_evidence(cohorts.evidence, cutoff, frozen, pending_cutoff)
-        cohorts.resolve(owners, frozen)
+            cohorts.resolve(owners, frozen)
+            results = {hour: cohorts.hour(hour) for hour in hours}
+            late_counts = self.checkpoint_scan(results, earliest_hour)
+        self.publish_late(late_counts, scan)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
-        lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
-        next_hour = max(next_hour, earliest_hour)
-        for hour in range(max(earliest_hour, min(scan, next_hour)), current, HOUR):
+        for hour, (total, deployments, _) in results.items():
             group = groups.get(hour, [])
-            total, deployments, late = cohorts.hour(hour)
-            if late > lates.get(hour, 0):
-                self.store.write("hourly", [Point("late_arrivals", self.metric_tags, {"late_count": late}, hour)])
             prior = total_row(group) if group else {}
             if not prior.get("final"):
                 expired = hour <= scanned_at - TIMELINE
@@ -399,4 +434,5 @@ class Worker:
                 self.save(next_day=day)
         return {"stream": self.tags, "next_hour": iso(next_hour), "next_day": iso(self.checkpoint["next_day"]),
                 "enrolled": iso(first), "evidence_count": self.checkpoint["evidence_count"],
-                "trace_count": self.checkpoint["trace_count"], "head_count": self.checkpoint["head_count"]}
+                "trace_count": self.checkpoint["trace_count"], "head_count": self.checkpoint["head_count"],
+                "late_count": self.checkpoint["late_count"]}

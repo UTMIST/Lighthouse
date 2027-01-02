@@ -73,7 +73,8 @@ that reached Core can claim an expired reference. If more distinct references
 claim an expired hour than its stored total supports, publication stops with
 `ambiguous recording ownership`. Restore the matching cursor and hourly data.
 Budget cursor and backup space for the busiest week of receipt fingerprints,
-up to two weeks of starts, up to 15 days of distinct trace associations and
+up to two weeks of starts, up to 15 days of distinct trace associations,
+late event hashes pending expiry or publication (at most 30 days) and
 one revision per hourly result in the recovery scan. The scan normally spans
 two weeks. Catch-up is bounded by the 30-day hourly retention. SQLite can
 retain peak file size.
@@ -90,8 +91,9 @@ start in any still-open UTC day expires. A legacy cursor lacks the identities
 needed to deduplicate later starts against already missing references.
 If that window has passed, check
 the affected day against an intact recovery point before resuming. The tick
-reports `evidence_count`, `trace_count` and `head_count` for receipt fingerprints,
-trace links and hourly checkpoints. Investigate a failed tick, stale checkpoint
+reports `evidence_count`, `trace_count`, `head_count` and `late_count` for retained
+receipt fingerprints, trace links, hourly checkpoints and late event hashes.
+Investigate a failed tick, stale checkpoint
 or unexpected drop in these counts. A missing cursor cannot enroll over retained
 hourly or production daily results. Restore the matching checkpoint instead.
 Restore the schema **and its data** before resuming. Recreating an empty table after data
@@ -146,7 +148,19 @@ expires, a stored day must have valid counts, coverage, date and metric version.
 Restore any missing or damaged committed day from a matching backup. Use the
 monthly archive verifier for a full historical check.
 
-The inclusive acceptance cutoff is six days after the end of the UTC start hour. A retry keeps its first acceptance timestamp. Before finalizing, the worker checks intake's durable timeline outbox through the cutoff and reads Core after that barrier. It holds the hour open for outstanding deliveries. If the seven-day timeline expires, the worker marks the result partial and retains the last provisional counts it can substantiate. A long outage can outlast hourly retention. Such days use surviving final hours and explicitly record missing coverage. Known linked starts and outcomes first received after the deadline are counted in `lighthouse_hourly.late_arrivals` while the recording can still be identified. They leave the finalized counts intact.
+The inclusive acceptance cutoff is six days after the end of the UTC start hour. A retry keeps its first acceptance timestamp. Before finalizing, the worker checks intake's durable timeline outbox through the cutoff and reads Core after that barrier. It holds the hour open for outstanding deliveries. If the seven-day timeline expires, the worker marks the result partial and retains the last provisional counts it can substantiate. A long outage can outlast hourly retention. Such days use surviving final hours and explicitly record missing coverage.
+
+`lighthouse_hourly.late_arrivals` counts distinct late starts and linked outcomes
+per start hour while the worker can identify the recording. They leave finalized
+counts intact. The cursor checkpoints event ID hashes before publishing the
+cumulative count. They survive restarts and partial timeline expiry. Once the
+entire start hour expires, the next tick retires the hashes after confirming the
+count in Core. Failed writes can retry until the 30-day hourly cutoff.
+
+Upgrade before the first receipt in the affected hour expires when exact late
+counts matter. Older cursors stored no late IDs. If receipts have already
+expired at upgrade, the worker keeps the larger of the published count and the
+distinct IDs it can still establish. This is a lower bound for that hour.
 
 An operator can certify an hour in `lighthouse_hourly.coverage_hours` after auditing continuous independent producer and pipeline telemetry and drop counts. Use UTC hour start as `time`, tags `producer`, `environment`, `traffic`, and Boolean fields `producer_continuous`, `pipeline_continuous`, `no_drops`. The worker requires all three and overrides positive attestations when it observes reported drops, export failures or a start without a recording reference. Sparse heartbeat signals and empty hours produce unknown coverage by default. The pilot has no automatic source of positive attestations.
 

@@ -249,14 +249,14 @@ def check_cursor(db):
     if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
             first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
         raise ValueError("inconsistent enrollment cursor")
-    # Older cursors have only progress or progress plus evidence. A failed
-    # first scan may create empty tables before committing their counts.
+    # Late IDs were added after trace and revision history. A failed first
+    # scan may create empty tables before committing their counts.
     history = {"trace_count", "head_count"} & state.keys()
-    if history and (len(history) != 2 or "evidence_count" not in state):
+    if (history or "late_count" in state) and (len(history) != 2 or "evidence_count" not in state):
         raise ValueError("incomplete cursor history checkpoint")
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for table, key in (("evidence", "evidence_count"), ("trace_refs", "trace_count"),
-                       ("hourly_heads", "head_count")):
+                       ("hourly_heads", "head_count"), ("late_ids", "late_count")):
         if key not in state and table not in tables:
             continue
         expected = state.get(key, 0)
@@ -281,6 +281,11 @@ def check_cursor(db):
                 OR typeof(revision)!='integer' OR revision<=0
                 OR typeof(digest)!='blob' OR length(digest)!=32 LIMIT 1""", (HOUR,)).fetchone():
             raise ValueError("invalid cursor hourly revision")
+    if "late_count" in state:
+        if db.execute("""SELECT 1 FROM late_ids WHERE
+                typeof(hour)!='integer' OR hour<? OR hour%?!=0
+                OR typeof(event)!='blob' OR length(event)!=32 LIMIT 1""", (first, HOUR)).fetchone():
+            raise ValueError("invalid cursor late receipt")
     return {"first_hour": first, "next_hour": hour, "next_day": day}
 
 

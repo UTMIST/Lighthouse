@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from ops.backup import CHUNK, DEFINITION, HOUR, LEDGER, PARTS, ROOT, STREAM_TIMEOUT, receive, restore, snapshot, stream
+from rollups.metric import CORRECTION
 from rollups.test_rollups import MemoryStore, event
 from rollups.worker import Worker, state_db
 
@@ -476,22 +477,30 @@ class RotationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "evidence count"):
                 receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
 
-    def test_rotation_requires_intact_trace_associations_and_hourly_heads(self):
+    def test_rotation_requires_intact_trace_associations_hourly_heads_and_late_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)
             dest = Path(tmp) / "backup"
             cursor = src / "rollups/lighthouse-staging.sqlite"
             store = MemoryStore()
-            store.events = [event("meeting", "capture.started", 1, traffic="synthetic", environment="staging")]
+            now = CORRECTION + 2 * HOUR
+            store.events = [event("meeting", "capture.started", 1, traffic="synthetic", environment="staging"),
+                            event("late", "capture.started", 2, arrived=now, traffic="synthetic", environment="staging")]
             with state_db(src / "rollups", "lighthouse-staging") as db:
                 db.execute("DELETE FROM progress")
-                Worker(store, db, "staging", "synthetic").tick(HOUR, 0)
+                info = Worker(store, db, "staging", "synthetic").tick(now, 0)
+                self.assertEqual(info["late_count"], 1)
             valid = cursor.read_bytes()
             receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
             for mutation in (
                     "DELETE FROM progress WHERE key='trace_count'",
                     "DELETE FROM progress WHERE key IN ('trace_count','head_count')",
                     "DELETE FROM progress WHERE key='evidence_count'",
+                    "DELETE FROM progress WHERE key='late_count'",
+                    "DELETE FROM late_ids", "DROP TABLE late_ids",
+                    "UPDATE late_ids SET event=zeroblob(31)",
+                    "UPDATE late_ids SET event=printf('%032d', 0)",
+                    "UPDATE late_ids SET hour=1", f"UPDATE late_ids SET hour={-HOUR}",
                     "DELETE FROM trace_refs", "DROP TABLE hourly_heads",
                     "UPDATE trace_refs SET trace=zeroblob(31)",
                     "UPDATE trace_refs SET ref=zeroblob(31)",
@@ -499,21 +508,28 @@ class RotationTest(unittest.TestCase):
                     "UPDATE trace_refs SET hour=1",
                     "UPDATE hourly_heads SET digest=zeroblob(31)",
                     "UPDATE hourly_heads SET revision=0",
-                    "UPDATE hourly_heads SET hour=1"):
+                    "UPDATE hourly_heads SET hour=1 WHERE hour=0"):
                 cursor.write_bytes(valid)
                 with state_db(src / "rollups", "lighthouse-staging") as db:
                     db.execute(mutation)
                 with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "cursor"):
                     receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
             self.assertEqual([p.name for p in dest.glob("*.tar")], ["lighthouse-2026-01-01.tar"])
+            # A cursor from before late-ID tracking still has the older history.
+            cursor.write_bytes(valid)
+            with state_db(src / "rollups", "lighthouse-staging") as db:
+                db.execute("DELETE FROM progress WHERE key='late_count'")
+                db.execute("DROP TABLE late_ids")
+            receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
             # An interrupted first scan can create empty tables before the
             # transactional cursor checkpoint. A previous cursor remains valid.
             cursor.write_bytes(valid)
             with state_db(src / "rollups", "lighthouse-staging") as db:
-                db.execute("DELETE FROM progress WHERE key IN ('trace_count','head_count')")
+                db.execute("DELETE FROM progress WHERE key IN ('trace_count','head_count','late_count')")
+                db.execute("DELETE FROM late_ids")
                 db.execute("DELETE FROM trace_refs")
                 db.execute("DELETE FROM hourly_heads")
-            receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
 
     def test_rotates_only_after_verified_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:

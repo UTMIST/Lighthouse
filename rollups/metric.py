@@ -166,7 +166,7 @@ class Cohorts:
             unknown = not lost and DRAINED not in seen
             total.include(lost, unknown)
             groups[deployment].include(lost, unknown)
-        return asdict(total), {key: asdict(value) for key, value in groups.items()}, len(late)
+        return asdict(total), {key: asdict(value) for key, value in groups.items()}, late
 
 
 def summarize(hours):

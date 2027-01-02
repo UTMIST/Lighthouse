@@ -368,7 +368,8 @@ class RollupTest(unittest.TestCase):
             db.execute("DROP TABLE evidence")
             db.execute("DROP TABLE trace_refs")
             db.execute("DROP TABLE hourly_heads")
-            db.execute("DELETE FROM progress WHERE key IN ('evidence_count','head_count','trace_count')")
+            db.execute("DROP TABLE late_ids")
+            db.execute("DELETE FROM progress WHERE key IN ('evidence_count','head_count','trace_count','late_count')")
         self.store.pending = self.deadline
         self.tick(self.deadline + HOUR // 4)
         self.store.pending = None
@@ -477,7 +478,8 @@ class RollupTest(unittest.TestCase):
         with state_db(self.temp.name, "production") as db:
             db.execute("DROP TABLE trace_refs")
             db.execute("DROP TABLE hourly_heads")
-            db.execute("DELETE FROM progress WHERE key IN ('head_count','trace_count')")
+            db.execute("DROP TABLE late_ids")
+            db.execute("DELETE FROM progress WHERE key IN ('head_count','trace_count','late_count')")
         info = self.tick(self.deadline - 1)
         self.assertEqual(info["trace_count"], 10)
         self.assertGreater(info["head_count"], 0)
@@ -660,6 +662,77 @@ class RollupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             archive.create(self.store, out, "2026-02", self.day, self.deadline)
 
+    def test_late_ids_survive_partial_expiry_restarts_and_duplicate_delivery(self):
+        expiry = self.hour + TIMELINE
+        tail = self.hour + 3 * HOUR // 4
+        self.store.events = [event("r", "capture.started", tail),
+                             event("early", "capture.started", self.hour + 1, self.deadline + 1),
+                             event("late", "capture.started", tail, expiry + HOUR // 4),
+                             event(None, "capture.voice_lost", tail + 1, expiry + HOUR // 4, trace="r")]
+        self.tick(self.deadline + HOUR)
+        final = self.latest(self.hour)
+        daily = self.store.read_days(self.day, self.day + DAY)
+        self.assertTrue(final["final"])
+        self.assertEqual(self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)[0]["late_count"], 1)
+        # The first late receipt is gone when the other two become visible.
+        self.store.events.extend(copy.deepcopy(self.store.events))
+        for now in (expiry + HOUR // 3, expiry + HOUR // 2):
+            info = self.tick(now)
+            row, = self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)
+            self.assertEqual(row["late_count"], 3)
+            self.assertEqual(info["late_count"], 3)
+        self.assertEqual(self.tick(expiry + HOUR)["late_count"], 0)
+        self.assertEqual(self.latest(self.hour), final)
+        self.assertEqual(self.store.read_days(self.day, self.day + DAY), daily)
+
+    def test_late_write_retries_after_full_expiry_with_or_without_ack(self):
+        expiry = self.hour + TIMELINE
+        write = self.store.write
+        for stream, traffic, committed in (("production", "live", False), ("staging", "synthetic", True)):
+            self.tick(self.deadline, stream)
+            self.store.events = [event("late", "capture.started", self.hour + 1, self.deadline + 1,
+                                       environment=stream, traffic=traffic)]
+
+            def disconnect(tier, points):
+                self.assertEqual(points[0].table, "late_arrivals")
+                if committed:
+                    write(tier, points)
+                raise OSError("disconnected")
+
+            with patch.object(self.store, "write", side_effect=disconnect), self.assertRaises(OSError):
+                self.tick(self.deadline + HOUR, stream)
+            self.tick(expiry + HOUR, stream)
+            rows = self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)
+            self.assertEqual([r["late_count"] for r in rows if r["environment"] == stream], [1])
+            self.assertEqual(self.tick(expiry + HOUR, stream)["late_count"], 0)
+
+    def test_failed_late_writes_are_bounded_by_hourly_retention(self):
+        for offset in (0, 30 * DAY):
+            self.store.events.append(event("late", "capture.started", self.hour + offset,
+                                           self.deadline + offset + 1))
+            with patch.object(self.store, "write", side_effect=OSError), self.assertRaises(OSError):
+                self.tick(self.deadline + offset + HOUR)
+            with state_db(self.temp.name, "production") as db:
+                self.assertEqual(list(db.execute("SELECT hour FROM late_ids")), [(self.hour + offset,)])
+                self.assertEqual(dict(db.execute("SELECT * FROM progress"))["late_count"], 1)
+
+    def test_legacy_late_count_is_a_floor_and_damaged_checkpoint_stops_the_tick(self):
+        expiry = self.hour + TIMELINE
+        self.store.events = [event("a", "capture.started", self.hour, self.deadline + 1),
+                             event("b", "capture.started", self.hour + HOUR // 2, self.deadline + 2)]
+        self.tick(self.deadline + HOUR)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DROP TABLE late_ids")
+            db.execute("DELETE FROM progress WHERE key='late_count'")
+        # Only one of the two previously counted IDs survives the upgrade.
+        self.assertEqual(self.tick(expiry + HOUR // 4)["late_count"], 1)
+        row, = self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)
+        self.assertEqual(row["late_count"], 2)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DELETE FROM late_ids")
+        with self.assertRaisesRegex(RuntimeError, "history differs"):
+            self.tick(expiry + HOUR)
+
     def test_first_arrival_on_cutoff_with_fast_producer_clock(self):
         self.store.events = [event("r", "capture.started", self.hour),
                              event("r", "capture.voice_lost", self.deadline + 10, self.deadline)]
@@ -737,7 +810,7 @@ class RollupTest(unittest.TestCase):
         counts, groups, late = cohorts.hour(self.hour)
         self.assertEqual({"observed": 3, "affected": 1, "unknown_outcome": 2}, counts)
         self.assertEqual({"first": counts}, groups)
-        self.assertEqual(0, late)
+        self.assertEqual(set(), late)
         self.assertEqual(0, cohorts.hour(self.hour + HOUR)[0]["observed"])
 
     def test_daily_cursor_needs_a_valid_committed_row_even_after_hourly_expiry(self):
@@ -781,7 +854,7 @@ class RollupTest(unittest.TestCase):
         rows = [event("r", "capture.started", self.hour, self.deadline + 1),
                 event("r", "capture.started", self.hour + HOUR, self.deadline)]
         cohorts = Cohorts(rows, self.deadline + HOUR)
-        self.assertEqual((0, 1), (cohorts.hour(self.hour)[0]["observed"], cohorts.hour(self.hour)[2]))
+        self.assertEqual((0, 1), (cohorts.hour(self.hour)[0]["observed"], len(cohorts.hour(self.hour)[2])))
         self.assertEqual(1, cohorts.hour(self.hour + HOUR)[0]["observed"])
 
     def test_delayed_first_tick_cannot_change_a_trace_join_with_late_evidence(self):
