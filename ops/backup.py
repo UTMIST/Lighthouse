@@ -249,16 +249,38 @@ def check_cursor(db):
     if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
             first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
         raise ValueError("inconsistent enrollment cursor")
+    # Older cursors have only progress or progress plus evidence. A failed
+    # first scan may create empty tables before committing their counts.
+    history = {"trace_count", "head_count"} & state.keys()
+    if history and (len(history) != 2 or "evidence_count" not in state):
+        raise ValueError("incomplete cursor history checkpoint")
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for table, key in (("evidence", "evidence_count"), ("trace_refs", "trace_count"),
+                       ("hourly_heads", "head_count")):
+        if key not in state and table not in tables:
+            continue
+        expected = state.get(key, 0)
+        if (type(expected) is not int or table not in tables or
+                db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != expected):
+            raise ValueError(f"cursor {table} count mismatch")
     if "evidence_count" in state:
-        count, = db.execute("SELECT count(*) FROM evidence").fetchone()
-        if state["evidence_count"] != count:
-            raise ValueError("cursor evidence count mismatch")
         if db.execute("""SELECT 1 FROM evidence WHERE
                 typeof(fingerprint)!='blob' OR length(fingerprint)!=32
                 OR typeof(hour)!='integer' OR hour<0 OR hour%?!=0
                 OR (owner IS NOT NULL AND (typeof(owner)!='blob' OR length(owner)!=32)) LIMIT 1""",
                       (HOUR,)).fetchone():
             raise ValueError("invalid cursor evidence")
+    if history:
+        if db.execute("""SELECT 1 FROM trace_refs WHERE
+                typeof(trace)!='blob' OR length(trace)!=32 OR typeof(ref)!='blob' OR length(ref)!=32
+                OR typeof(accepted_ns)!='integer' OR accepted_ns<0
+                OR typeof(hour)!='integer' OR hour<0 OR hour%?!=0 LIMIT 1""", (HOUR,)).fetchone():
+            raise ValueError("invalid cursor trace association")
+        if db.execute("""SELECT 1 FROM hourly_heads WHERE
+                typeof(hour)!='integer' OR hour<0 OR hour%?!=0
+                OR typeof(revision)!='integer' OR revision<=0
+                OR typeof(digest)!='blob' OR length(digest)!=32 LIMIT 1""", (HOUR,)).fetchone():
+            raise ValueError("invalid cursor hourly revision")
     return {"first_hour": first, "next_hour": hour, "next_day": day}
 
 
