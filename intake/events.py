@@ -118,6 +118,50 @@ def validate_traffic(identity, traffic):
         raise BadInput("invalid traffic")
 
 
+def pending_object(pending):
+    if not isinstance(pending, str):
+        raise ValueError("invalid intake ledger outbox record")
+    try:
+        fields = json.loads(pending)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid intake ledger outbox JSON") from exc
+    if not isinstance(fields, dict):
+        raise ValueError("invalid intake ledger outbox record")
+    return fields
+
+
+def pending_fields(pending, stamp, accepted, identity, *, compact):
+    """Validate a queued record before retry or cold backup rotation."""
+    if pending is None:
+        return None
+    fields = pending_object(pending)
+    window = TIMELINE_WINDOW if compact else RAW_WINDOW
+    if (type(stamp) is not int or type(accepted) is not int or min(stamp, accepted) < 0 or
+            not accepted - window < stamp <= accepted + MAX_SOURCE_LEAD):
+        raise ValueError("invalid intake ledger outbox time")
+    required = set(TAGS) | {"component", "operation", "event_name", "traffic"}
+    if (type(fields.get("accepted_ns")) is not int or
+            fields.pop("accepted_ns") != accepted or not required <= fields.keys()):
+        raise ValueError("invalid intake ledger outbox record")
+    allowed = set(TAGS) | TEXT | TIMELINE_INTS
+    if not compact:
+        allowed |= RAW_INTS | RAW_TEXT
+    if fields.keys() - allowed:
+        raise ValueError("invalid intake ledger outbox fields")
+    try:
+        for key, value in fields.items():
+            field = "intValue" if type(value) is int else "stringValue"
+            scalar(key, {field: value})
+        validate_traffic(fields, fields["traffic"])
+    except BadInput as exc:
+        raise ValueError("invalid intake ledger outbox value") from exc
+    if compact and not timeline_eligible(fields):
+        raise ValueError("ineligible intake ledger outbox timeline record")
+    if observation_identity(fields) != identity:
+        raise ValueError("intake ledger outbox identity mismatch")
+    return fields
+
+
 def project(log, identity, now):
     if not isinstance(log, dict):
         raise BadInput("invalid log record")

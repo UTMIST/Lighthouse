@@ -7,7 +7,8 @@ import threading
 import time
 
 from events import (BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_NAMES,
-                    TIMELINE_WINDOW, observation_digest, observation_identity, timeline_digest, timeline_eligible)
+                    TIMELINE_WINDOW, observation_digest, observation_identity, pending_fields, pending_object,
+                    timeline_digest, timeline_eligible)
 
 # Bound writes in each cleanup transaction. Keep enough headroom for the
 # checkpoint and page moves even while admission is paused.
@@ -21,18 +22,38 @@ class OutboxCorruption(sqlite3.DatabaseError):
 
 def verify_pending(tier, key, stamp, payload, accepted, digest):
     try:
-        fields = json.loads(payload)
-        if (not isinstance(fields, dict) or type(fields.get("accepted_ns")) is not int or
-                type(accepted) is not int or fields.pop("accepted_ns") != accepted or
-                observation_identity(fields) != key):
-            raise ValueError
+        fields = pending_fields(payload, stamp, accepted, key, compact=tier == "timeline")
         if tier == "raw":
             if observation_digest(stamp, fields) != digest:
                 raise ValueError
         elif digest != b"" and digest != timeline_digest(stamp, payload):
             raise ValueError
-    except (KeyError, TypeError, ValueError, RecursionError):
-        raise OutboxCorruption(f"{tier} outbox identity, first acceptance or digest mismatch") from None
+    except ValueError:
+        raise OutboxCorruption(f"{tier} outbox record or digest mismatch") from None
+
+
+def legacy_checksum(raw, timeline, key, stamp, accepted, digest):
+    # Some original observations contained only timeline fields. Otherwise
+    # use raw just for the fields omitted by the compact projection.
+    try:
+        compact = pending_fields(timeline, stamp, accepted, key, compact=True)
+        if observation_digest(stamp, compact) != digest:
+            details = pending_object(raw)
+            original = {k: v for k, v in details.items() if k in RAW_INTS | RAW_TEXT}
+            original.update(compact)
+            if observation_digest(stamp, original) != digest:
+                return None
+    except ValueError:
+        return None
+    return timeline_digest(stamp, timeline)
+
+
+# Check a legacy pair on read and retain the result atomically when the
+# corroborating raw payload is cleared. NULL with a pending timeline fails
+# closed, even on a later retry after raw expiry. No ledger scan at startup.
+TIMELINE_CHECKSUM = """CASE WHEN timeline_digest=X'' AND raw IS NOT NULL AND timeline IS NOT NULL
+    THEN legacy_checksum(raw,timeline,identity,source_ns,accepted_ns,digest) ELSE timeline_digest END"""
+CLEAR_RAW = "raw=NULL,timeline_digest=" + TIMELINE_CHECKSUM
 
 
 class Ledger:
@@ -40,6 +61,7 @@ class Ledger:
         self.clock = clock
         self.lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.create_function("legacy_checksum", 6, legacy_checksum)
         self.db.executescript("""
             PRAGMA auto_vacuum=INCREMENTAL;
             PRAGMA journal_mode=WAL;
@@ -66,8 +88,8 @@ class Ledger:
         if "timeline_required" not in columns:
             self.db.execute("ALTER TABLE observations ADD COLUMN timeline_required INTEGER")
         if "timeline_digest" not in columns:
-            # Empty bytes mark pre-upgrade records. Never bless an old payload
-            # by hashing it after the fact, or rewrite a large ledger at boot.
+            # Empty bytes mark pre-upgrade records. Validate legacy pairs
+            # lazily against the original digest to avoid a boot-time rewrite.
             self.db.execute("ALTER TABLE observations ADD COLUMN timeline_digest BLOB DEFAULT X''")
         self.incremental = self.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         if not self.incremental:
@@ -118,7 +140,7 @@ class Ledger:
     def pending(self, tier, keys=None):
         assert tier in ("raw", "timeline")
         window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
-        checksum = "digest" if tier == "raw" else "timeline_digest"
+        checksum = "digest" if tier == "raw" else TIMELINE_CHECKSUM
         query = (f"SELECT identity,source_ns,{tier},accepted_ns,{checksum} FROM observations "
                  f"WHERE {tier} IS NOT NULL AND source_ns>?")
         params = [self.clock() - window]
@@ -137,7 +159,7 @@ class Ledger:
             window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
             cutoff = self.clock() - window
             # Keep expired in-flight timeline rows pending for clean() to mark missed.
-            assignment = "timeline=NULL,timeline_digest=NULL,timeline_required=1" if tier == "timeline" else "raw=NULL"
+            assignment = "timeline=NULL,timeline_digest=NULL,timeline_required=1" if tier == "timeline" else CLEAR_RAW
             self.db.executemany(f"UPDATE observations SET {assignment} "
                                 f"WHERE identity=? AND {tier} IS NOT NULL AND source_ns>?", ((k, cutoff) for k in keys))
 
@@ -162,8 +184,8 @@ class Ledger:
             # cutoffs in pending() regardless of the physical cleanup backlog.
             for _ in range(4):
                 with self.db:
-                    raw = self.db.execute("""
-                        UPDATE observations SET raw=NULL WHERE rowid IN (
+                    raw = self.db.execute(f"""
+                        UPDATE observations SET {CLEAR_RAW} WHERE rowid IN (
                           SELECT rowid FROM observations INDEXED BY expiring_raw
                           WHERE source_ns<=? AND raw IS NOT NULL LIMIT ?)
                     """, (now - RAW_WINDOW, CLEAN_BATCH))

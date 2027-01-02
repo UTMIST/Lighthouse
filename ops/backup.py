@@ -140,44 +140,11 @@ def check_wal(db, path, archive, names):
                         raise ValueError("incomplete intake ledger WAL tail")
 
 
-def pending_fields(pending, accepted, identity, *, compact):
+def check_observations(db):
     # Only the receiver has the full checkout. The cold stream container
     # mounts this script alone and never opens the source ledger.
-    from intake.events import (RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput,
-                               observation_identity, scalar, timeline_eligible, validate_traffic)
-
-    if pending is None:
-        return None
-    try:
-        fields = json.loads(pending)
-    except (ValueError, RecursionError) as exc:
-        raise ValueError("invalid intake ledger outbox JSON") from exc
-    required = set(TAGS) | {"component", "operation", "event_name", "traffic"}
-    if (not isinstance(fields, dict) or type(fields.get("accepted_ns")) is not int or
-            fields.pop("accepted_ns") != accepted or not required <= fields.keys()):
-        raise ValueError("invalid intake ledger outbox record")
-    allowed = set(TAGS) | TEXT | TIMELINE_INTS
-    if not compact:
-        allowed |= RAW_INTS | RAW_TEXT
-    if fields.keys() - allowed:
-        raise ValueError("invalid intake ledger outbox fields")
-    try:
-        for key, value in fields.items():
-            field = "intValue" if type(value) is int else "stringValue"
-            scalar(key, {field: value})
-        validate_traffic(fields, fields["traffic"])
-    except BadInput as exc:
-        raise ValueError("invalid intake ledger outbox value") from exc
-    if compact and not timeline_eligible(fields):
-        raise ValueError("ineligible intake ledger outbox timeline record")
-    if observation_identity(fields) != identity:
-        raise ValueError("intake ledger outbox identity mismatch")
-    return fields
-
-
-def check_observations(db):
     from intake.events import (MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW,
-                               observation_digest, timeline_digest)
+                               observation_digest, pending_fields, timeline_digest)
 
     raw_only = RAW_INTS | RAW_TEXT
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
@@ -206,12 +173,12 @@ def check_observations(db):
     for identity, digest, stamp, accepted, raw, timeline, saved in db.execute(f"""
             SELECT identity,digest,source_ns,accepted_ns,raw,timeline,{checksum} FROM observations
             WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
-        full = pending_fields(raw, accepted, identity, compact=False)
-        compact = pending_fields(timeline, accepted, identity, compact=True)
+        full = pending_fields(raw, stamp, accepted, identity, compact=False)
+        compact = pending_fields(timeline, stamp, accepted, identity, compact=True)
         if compact is not None and saved != b"" and saved != timeline_digest(stamp, timeline):
             raise ValueError("intake ledger outbox timeline digest mismatch")
         # Both ledger versions hash the original observation before adding
-        # accepted_ns. A compact payload alone cannot reproduce that digest.
+        # accepted_ns. A compact payload may omit raw-only fields.
         if full is not None:
             if observation_digest(stamp, full) != digest:
                 raise ValueError("intake ledger outbox digest mismatch")

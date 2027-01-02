@@ -186,6 +186,117 @@ class Delivery(unittest.TestCase):
             self.app.deliver()
         pending.assert_called_once()
 
+    def test_legacy_conflict_stays_blocked_after_raw_ack_or_expiry_and_restart(self):
+        # Both are old reservations with a valid raw proof but a damaged
+        # compact outcome. Only the first raw payload gets acknowledged.
+        ledger = self.app.ledger
+        _, fields = self.rows[0]
+        keys = ledger.reserve([(self.now, dict(fields, event_id=key, elapsed_ms=5))
+                               for key in ("acked", "expired")])
+        with ledger.db as db:
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
+            db.execute("UPDATE observations SET timeline=replace(timeline,'capture.started','capture.drained')")
+        db.close()
+        self.reopen()
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.app.ledger.pending("timeline")
+        self.app.ledger.delivered("raw", keys[:1])
+        self.now += 2 * DAY
+        self.app.ledger.clean()
+        self.app.ledger.db.close()
+        self.reopen()
+        for key in keys:
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.app.ledger.pending("timeline", [key])
+        with patch("server.send") as export, self.assertRaises(sqlite3.DatabaseError):
+            self.app.deliver()
+        export.assert_not_called()
+        self.assertFalse(self.app.ledger.pending("raw"))
+        self.assertEqual(self.app.ledger.drain(self.now)["pending"], 2)
+
+    def test_verified_legacy_compact_survives_raw_damage_and_retains_its_proof(self):
+        ledger = self.app.ledger
+        _, fields = self.rows[0]
+        keys = ledger.reserve([(self.now, dict(fields, event_id=key, elapsed_ms=42))
+                               for key in ("good", "changed", "unproven")])
+        with ledger.db as db:
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+            # For changed, the raw copy of a shared field is damaged.
+            # For unproven, the original digest cannot verify either copy.
+            db.execute("UPDATE observations SET raw=replace(raw,'capture.started','!') "
+                       "WHERE identity=?", (keys[1],))
+            db.execute("UPDATE observations SET source_ns=source_ns+1 WHERE identity=?", (keys[2],))
+        db.close()
+        self.reopen()
+        self.assertEqual(len(self.app.ledger.pending("timeline", keys[:2])), 2)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.app.ledger.pending("timeline", keys[2:])
+        self.now += 2 * DAY
+        self.app.ledger.clean()
+        self.app.ledger.db.close()
+        self.reopen()
+        self.assertEqual(len(self.app.ledger.pending("timeline", keys[:2])), 2)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.app.ledger.pending("timeline", keys[2:])
+        with self.app.ledger.db as db:
+            db.execute("UPDATE observations SET timeline=replace(timeline,'capture.started','capture.drained')")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.app.ledger.pending("timeline", keys[:1])
+
+    def test_legacy_compact_can_match_original_without_parsing_corrupt_raw(self):
+        ledger = self.app.ledger
+        ledger.reserve(self.rows)
+        with ledger.db as db:
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+            db.execute("UPDATE observations SET raw='{'")
+        db.close()
+        self.reopen()
+        with patch("server.send") as send, self.assertRaises(sqlite3.DatabaseError):
+            self.app.deliver()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], TIER_URLS["timeline"])
+        self.assertFalse(self.app.ledger.pending("timeline"))
+
+    def test_legacy_compact_only_cannot_bypass_original_clock_checks(self):
+        ledger = self.app.ledger
+        keys = ledger.reserve(self.rows)
+        ledger.delivered("raw", keys)
+        with ledger.db as db:
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+        db.close()
+        self.reopen()
+        db = self.app.ledger.db
+        for stamp in (self.now + 61 * 10**9, self.now + DAY, self.now + 7 * DAY):
+            with db:
+                db.execute("UPDATE observations SET source_ns=?", (stamp,))
+            with self.subTest(stamp=stamp), patch("server.send") as send:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    self.app.deliver()
+                send.assert_not_called()
+                self.assertEqual(self.app.ledger.drain(self.now)["pending"], 1)
+
+    def test_legacy_pending_rows_respect_current_scope_and_compact_policy(self):
+        ledger = self.app.ledger
+        _, fields = self.rows[0]
+        keys = ledger.reserve([(self.now, dict(fields, event_id=env, environment=env, traffic=label))
+                               for env, label in (("pilot", "live"), ("staging", "live"),
+                                                  ("production", "synthetic"), ("other", "live"))])
+        ledger.delivered("raw", keys[3:])
+        with ledger.db as db:
+            db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+            db.execute("UPDATE observations SET timeline=replace(timeline,'capture.started','admitted') "
+                       "WHERE identity=?", (keys[3],))
+        db.close()
+        self.reopen()
+        for tier in ("raw", "timeline"):
+            self.assertEqual(len(self.app.ledger.pending(tier, keys[:1])), 1)
+            for key in keys[1:3]:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    self.app.ledger.pending(tier, [key])
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.app.ledger.pending("timeline", keys[3:])
+
     def test_cutoff_between_reservation_and_write_is_not_a_success(self):
         original = self.app.ledger.reserve
 
