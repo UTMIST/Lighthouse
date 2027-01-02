@@ -569,6 +569,23 @@ class RotationTest(unittest.TestCase):
                 db.execute("DELETE FROM hourly_heads")
             receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
 
+    def test_rotation_rejects_skipped_or_misaligned_archive_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            (src / "rollups/lighthouse-staging.sqlite").rename(src / "rollups/lighthouse-production.sqlite")
+            month = 31 * 24 * HOUR  # First day of February 1970.
+            with state_db(src / "rollups", "lighthouse-production") as db:
+                db.execute("UPDATE progress SET ns=? WHERE key IN ('next_day','next_hour')", (month,))
+                db.execute("INSERT INTO progress VALUES('next_archive',?)", (month,))
+            receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "production")
+            for position in (0, month - HOUR, month + 28 * 24 * HOUR):
+                with state_db(src / "rollups", "lighthouse-production") as db:
+                    db.execute("UPDATE progress SET ns=? WHERE key='next_archive'", (position,))
+                with self.subTest(position=position), self.assertRaisesRegex(ValueError, "archive cursor"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "production")
+            self.assertEqual([p.name for p in dest.glob("*.tar")], ["lighthouse-2026-01-01.tar"])
+
     def test_rotates_only_after_verified_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)

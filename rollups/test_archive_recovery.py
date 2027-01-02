@@ -11,6 +11,23 @@ from rollups.worker import state_db
 
 
 class ArchiveRecovery(unittest.TestCase):
+    def test_invalid_archive_position_cannot_silently_skip_closed_months(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = timestamp("2026-02-28T12:00:00Z")
+            through = timestamp("2026-04-01T00:00:00Z")
+            store = Mock(prefix="disposable")
+            for position in (first, through - DAY, through + 30 * DAY):
+                with state_db(tmp, "disposable-production") as db:
+                    db.executemany("INSERT OR REPLACE INTO progress VALUES(?,?)",
+                                   [("first_hour", first), ("next_day", through), ("next_archive", position)])
+                with self.subTest(position=position), patch.dict("os.environ", ROLLUP_ARCHIVE_CONFIGURED="yes"), \
+                        patch("rollups.__main__.Path") as path, patch("builtins.print") as report:
+                    export_pending(store, tmp, "/archive", through)
+                    report.assert_called_once()
+                    self.assertIn("invalid archive cursor", report.call_args.args[0])
+                    path.assert_not_called()
+            store.read_days.assert_not_called()
+
     def test_automatic_copy_requires_configured_mount_and_keeps_checkpoint_on_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             day = timestamp("2026-02-28T00:00:00Z")

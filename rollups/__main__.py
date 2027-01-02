@@ -26,7 +26,7 @@ def export_pending(store, directory, destination, now):
             with state_db(directory, name) as db:
                 state = Worker(store, db, "production", "live").checkpoint
                 enrolled = state["first_hour"]
-                cursor = state.get("next_archive", enrolled)
+                cursor = archive.archive_cursor(state)
                 month = iso(cursor)[:7]
                 end = archive.midnight(archive.dates(month)[1])
                 if end > state["next_day"]:

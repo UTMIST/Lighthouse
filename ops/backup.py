@@ -219,6 +219,8 @@ def check_ledger(archive, names, directory, scratch):
 
 
 def check_cursor(db):
+    from rollups.archive import archive_cursor
+
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise ValueError("cursor integrity check failed")
     state = dict(db.execute("SELECT key,ns FROM progress"))
@@ -226,6 +228,7 @@ def check_cursor(db):
     if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
             first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
         raise ValueError("inconsistent enrollment cursor")
+    archive_cursor(state)
     # Late IDs were added after trace and revision history. A failed first
     # scan may create empty tables before committing their counts.
     history = {"trace_count", "head_count"} & state.keys()
