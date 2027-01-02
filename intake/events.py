@@ -11,18 +11,23 @@ TAGS = ("producer", "environment", "event_id")
 TEXT = {
     "component", "operation", "event_name", "deployment", "traffic", "outcome",
     "support_ref", "trace_id", "span_id", "parent_span_id", "link_trace_id",
-    "link_span_id", "job_id", "cluster",
+    "link_span_id", "job_id", "cluster", "username", "provider", "purpose",
+    "http_method", "quota_unit",
 }
 RAW_INTS = {"elapsed_ms", "attempt", "queue_depth", "severity_number"}
 RAW_TEXT = {"severity_text"}
 SEVERITY = re.compile(r"(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)[234]?\Z")
-TIMELINE_INTS = {"dropped_before"}
+TIMELINE_INTS = {
+    "dropped_before", "request_count", "duration_ms", "http_status",
+    "estimated_quota_units",
+}
 TIMELINE_NAMES = {
     "start", "end", "record.saved_requested", "record.pdf_requested",
     "capture.started", "capture.stop_requested", "capture.voice_lost", "capture.drained",
     "stop.request", "stop.drain_confirmed", "stop.drain_disconnected", "stop.response",
     "pdf.posting", "pdf.posted", "save.pending", "save.confirmed", "link.pending",
     "link.posted", "telemetry.heartbeat", "telemetry.dropped", "telemetry.export_failed",
+    "proxy.request",
 }
 SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}\Z")
 IDS = {"trace_id": 32, "link_trace_id": 32, "span_id": 16, "parent_span_id": 16, "link_span_id": 16}

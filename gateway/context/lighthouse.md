@@ -35,6 +35,28 @@ ORDER BY time, producer, event_id LIMIT 200
 
 For a Rain job use producer, environment, cluster and job_id together. If the result is capped, page after the last ordered tuple within the same interval or narrow the interval. Check recording capture, document save, and link delivery independently. A posted link can coexist with capture.voice_lost.
 
+## Attribute proxy usage
+
+Creditor emits one `proxy.request` event per authenticated, completed request.
+The Lighthouse producer credential supplies `producer` and `environment`;
+`username` is the proxy's configured user label. `provider`, `purpose`,
+`http_method`, `http_status`, `outcome`, and `duration_ms` describe the request.
+Sum `request_count` for request totals. Optional `estimated_quota_units` and
+`quota_unit` fields will be present only after an estimator is implemented.
+These events do not include proxy tokens, request bodies, or query strings.
+Proxy events currently remain in the seven-day timeline only; there is no
+permanent Creditor usage rollup.
+
+```sql
+SELECT username, provider, purpose, SUM(request_count) AS requests
+FROM logs
+WHERE producer = 'creditor' AND environment = $env
+  AND event_name = 'proxy.request'
+  AND time >= CAST($start AS TIMESTAMP) AND time < CAST($end AS TIMESTAMP)
+GROUP BY username, provider, purpose
+ORDER BY username, provider, purpose
+```
+
 ## Count affected recordings
 
 The hourly metric is misty.voice_loss.v1. `observed` counts distinct recordings with capture.started. `affected` counts starts with capture.voice_lost. `unknown_outcome` counts starts missing capture.drained and capture.voice_lost. Coverage records observed gaps independently. Attribute recordings to the start hour and initial deployment. Select the greatest revision for the whole cohort before filtering by deployment. Read either kind=total or kind=deployment. This bounded lookup returns deployment-level counts for one hour.

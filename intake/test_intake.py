@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from events import BadInput, DAY, NS, envelope, records
 from ledger import Ledger
+from store import line as write_line
 
 
 class Acceptance(unittest.TestCase):
@@ -63,6 +64,41 @@ class Acceptance(unittest.TestCase):
         self.assertNotIn("body", raw)
         self.assertNotIn("severity_number", timeline)
         self.assertNotIn("severity_text", timeline)
+
+    def test_proxy_request_schema_preserves_attribution_and_quota_fields(self):
+        fields = {
+            "event_id": "proxy-request-1",
+            "component": "proxy",
+            "operation": "forward",
+            "event_name": "proxy.request",
+            "username": "ALICE",
+            "provider": "modal",
+            "purpose": "modal.api.TaskService.Run",
+            "http_method": "POST",
+            "http_status": 200,
+            "request_count": 1,
+            "duration_ms": 42,
+            "estimated_quota_units": 1250,
+            "quota_unit": "credits_milli",
+            "outcome": "success",
+        }
+        payload = envelope([(self.now, fields)])
+        self.ledger.reserve(records(payload, self.identity, self.now))
+
+        timeline = json.loads(self.ledger.pending("timeline")[0][2])
+        self.assertEqual(timeline["username"], "ALICE")
+        self.assertEqual(timeline["provider"], "modal")
+        self.assertEqual(timeline["purpose"], "modal.api.TaskService.Run")
+        self.assertEqual(timeline["request_count"], 1)
+        self.assertEqual(timeline["estimated_quota_units"], 1250)
+        self.assertEqual(timeline["quota_unit"], "credits_milli")
+
+        stored = envelope([(self.now, timeline)])
+        attributes = stored["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+        encoded = write_line(str(self.now), attributes, "timeline")
+        self.assertIn('username="ALICE"', encoded)
+        self.assertIn("request_count=1i", encoded)
+        self.assertIn("estimated_quota_units=1250i", encoded)
 
     def test_scope_token_rotation_and_revocation(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
