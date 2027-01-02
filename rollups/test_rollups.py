@@ -204,6 +204,89 @@ class RollupTest(unittest.TestCase):
         self.assertEqual((daily["observed"], daily["affected"]), (1, 1))
         self.assertTrue(daily["partial"])
 
+    def test_earlier_delivery_during_expiry_cannot_move_work_to_a_frozen_hour(self):
+        for stream, traffic in (("production", "live"), ("staging", "synthetic")):
+            tags = dict(environment=stream, traffic=traffic)
+            self.store.events = [event("other", "capture.started", self.day + 1, **tags),
+                                 event("r", "capture.started", self.hour, **tags),
+                                 event(None, "capture.voice_lost", self.hour + 1, trace="r", **tags)]
+            self.store.pending = self.day + CORRECTION + HOUR
+            self.tick(self.deadline - HOUR // 4, stream)
+            self.store.events.append(event("r", "capture.started", self.day + HOUR // 2, self.store.pending, **tags))
+            self.tick(self.deadline + HOUR // 4, stream)
+            self.store.pending = None
+            self.store.events.append(event("new", "capture.started", self.hour + 2, self.deadline, **tags))
+            self.tick(self.deadline + HOUR, stream)
+            self.assertEqual(self.latest(self.day, stream)["observed"], 1)
+            later = self.latest(self.hour, stream)
+            self.assertEqual((later["observed"], later["affected"]), (2, 1))
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((daily["observed"], daily["affected"], daily["partial"]), (3, 1, True))
+
+    def test_unpublished_expired_start_cannot_suppress_surviving_retry(self):
+        self.store.events = [event("r", "capture.started", self.day),
+                             event("r", "capture.started", self.hour),
+                             event(None, "capture.voice_lost", self.hour + 1, trace="r")]
+        with patch.object(self.store, "write", side_effect=OSError), self.assertRaises(OSError):
+            self.tick(self.deadline - HOUR // 4)
+        self.tick(self.deadline + HOUR)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((daily["observed"], daily["affected"], daily["partial"]), (1, 1, True))
+
+    def test_repeated_starts_in_nonempty_hours_keep_their_first_owner(self):
+        self.store.events = [event(ref, "capture.started", self.day + hour * HOUR)
+                             for hour in range(4) for ref in ("repeated", f"new-{hour}")]
+        self.tick(self.deadline - HOUR // 4)
+        for hour in range(5):
+            self.tick(self.deadline + hour * HOUR)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual(daily["observed"], 5)
+
+    def test_failed_move_into_nonempty_hour_stops_if_original_owners_are_ambiguous(self):
+        self.store.events = [event("a", "capture.started", self.day + 1),
+                             event("b", "capture.started", self.hour)]
+        self.store.pending = self.day + CORRECTION + HOUR
+        self.tick(self.deadline - HOUR)
+        self.store.events.append(event("b", "capture.started", self.day + 2, self.store.pending))
+        self.store.pending = None
+        with patch.object(self.store, "write", side_effect=OSError), self.assertRaises(OSError):
+            self.tick(self.deadline - HOUR // 4)
+        with state_db(self.temp.name, "production") as db:
+            before = list(db.iterdump())
+        with self.assertRaisesRegex(RuntimeError, "ambiguous recording ownership"):
+            self.tick(self.deadline + HOUR)
+        with state_db(self.temp.name, "production") as db:
+            self.assertEqual(list(db.iterdump()), before)
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+
+    def test_scan_crossing_retention_boundary_preserves_previous_owner(self):
+        self.store.events = [event("r", "capture.started", self.day + 1),
+                             event("r", "capture.started", self.day + 2 * HOUR)]
+        self.store.pending = self.day + 1
+        self.tick(self.deadline - HOUR // 4)
+        self.store.pending = None
+        # Core evaluates its source cutoff after the worker sampled the clock.
+        self.store.events.pop(0)
+        with patch("rollups.worker.time.monotonic_ns", side_effect=[0, 100]):
+            self.tick(self.deadline - 1)
+        self.tick(self.deadline + HOUR)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual(daily["observed"], 1)
+
+    def test_upgrade_during_partial_expiry_seeds_owner_from_visible_tail(self):
+        self.store.events = [event("r", "capture.started", self.day + HOUR // 2),
+                             event("r", "capture.started", self.hour)]
+        self.tick(self.deadline - HOUR // 4)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DROP TABLE evidence")
+            db.execute("DELETE FROM progress WHERE key='evidence_count'")
+        self.store.pending = self.deadline
+        self.tick(self.deadline + HOUR // 4)
+        self.store.pending = None
+        self.tick(self.deadline + HOUR)
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual(daily["observed"], 1)
+
     def test_late_gaps_never_override_coverage_and_other_operations_cannot_create_work(self):
         tags = dict(producer="misty", environment="production", traffic="live")
         proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)

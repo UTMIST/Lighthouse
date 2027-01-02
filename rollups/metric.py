@@ -49,15 +49,15 @@ class Counts:
 
 
 class Cohorts:
-    def __init__(self, rows, as_of, expired_owners=None):
+    def __init__(self, rows, as_of):
         self.evidence = {}
-        self.starts = {}
-        self.start_evidence = defaultdict(set)
+        self.hours = None
+        self.start_evidence = defaultdict(dict)
         self.late_starts = defaultdict(set)
         self.outcomes = defaultdict(list)
         self.gaps = set()
-        trace_refs = defaultdict(dict)
-        trace_only = []
+        self.trace_refs = defaultdict(dict)
+        self.trace_only = []
         for row in rows:
             accepted = int(row["accepted_ns"])
             source = timestamp(row["time"])
@@ -88,7 +88,7 @@ class Cohorts:
                 # After two distinct references have arrived, this trace is
                 # ambiguous at every later cutoff. Keep the earliest two even
                 # when Core returns events out of acceptance order.
-                refs = trace_refs[trace]
+                refs = self.trace_refs[trace]
                 refs[ref] = min(accepted, refs.get(ref, accepted))
                 if len(refs) > 2:
                     del refs[max(refs, key=refs.get)]
@@ -100,36 +100,46 @@ class Cohorts:
                     continue
                 # A correction can move the cohort earlier. The original
                 # observation must still exist until its own retention cutoff.
-                self.start_evidence[hour].add(ref)
-                # Retention can remove the first start while a duplicate is
-                # still visible. Its earlier cohort keeps ownership.
-                if expired_owners and expired_owners.get(owner, hour) < hour:
-                    continue
-                key = (source, row["event_id"], row.get("deployment") or "unknown")
-                if ref not in self.starts or key < self.starts[ref]:
-                    self.starts[ref] = key
+                candidates = self.start_evidence[hour]
+                key = (source, row["event_id"], row.get("deployment") or "unknown", owner)
+                if ref not in candidates or key < candidates[ref]:
+                    candidates[ref] = key
             if event in LOSS or event == DRAINED:
                 outcome = (source, accepted, event, row["event_id"])
                 if ref:
                     self.outcomes[ref].append(outcome)
                 elif trace:
-                    trace_only.append((trace, outcome))
-        for trace, outcome in trace_only:
-            refs = trace_refs[trace]
-            for ref in refs:
-                if ref not in self.starts:
+                    self.trace_only.append((trace, outcome))
+
+    def resolve(self, owners, frozen):
+        # Resolve starts only after the query ends. An hour can begin to
+        # expire during the scan, freezing its previous aggregate.
+        starts = {}
+        for hour, candidates in self.start_evidence.items():
+            for ref, key in candidates.items():
+                owner = owners.get(key[3])
+                if (owner is not None and owner < hour) or (hour in frozen and owner != hour):
                     continue
-                start = self.starts[ref][0]
+                if ref not in starts or key < starts[ref]:
+                    starts[ref] = key
+        for trace, outcome in self.trace_only:
+            refs = self.trace_refs[trace]
+            for ref in refs:
+                if ref not in starts:
+                    continue
+                start = starts[ref][0]
                 deadline = start // HOUR * HOUR + HOUR + CORRECTION
                 visible = [key for key, arrival in refs.items() if arrival <= deadline]
                 if visible == [ref]:
                     self.outcomes[ref].append(outcome)
         self.hours = defaultdict(list)
-        for ref, (start, _, deployment) in self.starts.items():
+        for ref, (start, _, deployment, _) in starts.items():
             hour = start // HOUR * HOUR
             self.hours[hour].append((ref, start, deployment))
 
     def hour(self, hour):
+        if self.hours is None:
+            self.resolve({}, {})
         deadline = hour + HOUR + CORRECTION
         total, groups, late = Counts(), defaultdict(Counts), self.late_starts[hour].copy()
         for ref, start, deployment in self.hours.get(hour, ()):

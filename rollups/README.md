@@ -55,13 +55,23 @@ or trace IDs. Each tick retires fingerprints as their source hours begin to
 expire. Start fingerprints include a hashed reference and stay until the entire
 UTC start day has aged out of the seven-day timeline. This prevents a later
 start for the same reference from counting again after the first expires.
+The worker checks ownership at the end of the scan. A frozen hour retains its
+previous counts. A start delivered after that freeze cannot move work out of
+another hour into the frozen result. When a write fails, only an hourly result
+that reached Core can claim an expired reference. If more distinct references
+claim an expired hour than its stored total supports, publication stops with
+`ambiguous recording ownership`. Restore the matching cursor and hourly data.
 Budget cursor and backup space for the busiest week plus one day of starts.
 SQLite reuses free pages and may retain its peak file size.
 
 Existing cursors gain fingerprints on their first successful scan. During
 upgrade the worker can check prior start counts, reported gaps and finalized
 hours, but it cannot prove individual receipts already lost before that scan.
-Upgrade with a known-good timeline and back up the cursor with Core. The tick
+Upgrade with a known-good timeline and back up the cursor with Core. Run the
+first upgraded tick before the earliest start in any still-open UTC day
+expires. A legacy cursor lacks the identities needed to deduplicate later
+starts against already missing references. If that window has passed, check
+the affected day against an intact recovery point before resuming. The tick
 reports `evidence_count`. Investigate a failed tick, stale checkpoint or
 unexpected drop in that count. A missing cursor cannot enroll over retained
 hourly or production daily results. Restore the matching checkpoint instead.

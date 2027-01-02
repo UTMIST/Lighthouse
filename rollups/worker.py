@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -115,21 +116,17 @@ class Worker:
         self.checkpoint.update(kwargs)
         self.state.commit()
 
-    def expired_owners(self, cutoff):
+    def check_evidence(self, records, cutoff, frozen):
         # A legacy cursor contains progress only. Once enrolled, never replace
         # a missing or truncated evidence table with an empty baseline.
-        if "evidence_count" not in self.checkpoint:
+        legacy = "evidence_count" not in self.checkpoint
+        if legacy:
             self.state.execute("""
                 CREATE TABLE IF NOT EXISTS evidence(
                     fingerprint BLOB PRIMARY KEY, hour INTEGER NOT NULL, owner BLOB
                 ) WITHOUT ROWID""")
         elif self.state.execute("SELECT count(*) FROM evidence").fetchone()[0] != self.checkpoint["evidence_count"]:
             raise RuntimeError("rollup evidence count differs from its checkpoint")
-        return dict(self.state.execute("""
-            SELECT owner, min(hour) FROM evidence WHERE owner IS NOT NULL AND hour<=?
-            GROUP BY owner""", (cutoff,)))
-
-    def check_evidence(self, records, cutoff):
         # First acceptance is immutable, but delivery can occur in any order.
         # Set inclusion allows delayed or corrective rows without allowing one
         # lost receipt to be replaced by another with the same aggregate count.
@@ -137,19 +134,42 @@ class Worker:
         for fingerprint, hour, owner in retained:
             if records.pop(fingerprint, None) != (hour, owner):
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
-        # A date-scoped reference may recur in the last hour of its UTC day.
-        # Retire its ownership as soon as that entire source day ages out.
+        # Only an existing aggregate can own an expired reference. The
+        # previous tick may have saved its evidence but failed to publish.
         day = cutoff // DAY * DAY
-        self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<?)",
-                           (cutoff, day))
-        # A delayed first scan can still see the tail of the expiring hour.
-        # Keep any visible owners even if that hour can no longer be verified.
-        self.state.executemany("INSERT INTO evidence VALUES(?,?,?) ON CONFLICT(fingerprint) DO NOTHING",
+        owners = {}
+        expired = self.state.execute("""
+            SELECT fingerprint,hour,owner FROM evidence WHERE hour<=? AND hour>=? AND owner IS NOT NULL
+        """, (cutoff, day))
+        orphaned = []
+        for key, hour, owner in expired:
+            if frozen.get(hour):
+                owners[owner] = min(owners.get(owner, hour), hour)
+            else:
+                orphaned.append((key,))
+        # On the first upgraded scan only the surviving tail can identify
+        # starts represented in a legacy hourly aggregate.
+        if legacy:
+            for hour, owner in records.values():
+                if owner is not None and hour >= day and frozen.get(hour):
+                    owners[owner] = min(owners.get(owner, hour), hour)
+        # A failed correction can checkpoint new starts alongside previously
+        # counted ones. If those cannot all belong to the published total,
+        # guessing which reference moved would corrupt a later cohort.
+        for hour, claimed in Counter(owners.values()).items():
+            if claimed > frozen[hour]:
+                raise RuntimeError(f"ambiguous recording ownership for {iso(hour)}")
+        self.state.executemany("DELETE FROM evidence WHERE fingerprint=?", orphaned)
+        self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<?)", (cutoff, day))
+        # A frozen revision cannot acquire a newly delivered start.
+        self.state.executemany("INSERT INTO evidence VALUES(?,?,?)",
                                ((key, hour, owner) for key, (hour, owner) in records.items()
-                                if hour > cutoff or (owner is not None and hour >= day)))
+                                if hour > cutoff or (owner is not None and hour >= day and
+                                                     (hour not in frozen or legacy and frozen[hour]))))
         # Commit before publishing. A lost Core acknowledgement must still
         # leave the inputs of an ambiguously committed revision protected.
         self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0])
+        return owners
 
     def publish(self, hour, group, total, deployments, coverage, reason, final):
         fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
@@ -220,14 +240,15 @@ class Worker:
         pending_cutoff = now
         if next_hour + HOUR + CORRECTION <= now:
             pending_cutoff = self.store.drained_through(now)
-        owners = self.expired_owners(now - TIMELINE)
         started = time.monotonic_ns()
         rows = self.store.timeline(max(scan, now - TIMELINE + 1), now + MAX_SOURCE_CLOCK_LEAD + 1, self.scope)
-        cohorts = Cohorts(rows, now, owners)
+        cohorts = Cohorts(rows, now)
         scanned_at = now + (time.monotonic_ns() - started)
         # A delayed job can resume across Core's query file limit using short disjoint ranges.
         groups = {}
-        read_start = max(earliest_hour, min(next_hour, scan, self.checkpoint["next_day"] if self.daily else scan))
+        # Include earlier frozen owners from the same UTC day in every stream.
+        read_start = max(earliest_hour, min(next_hour, scan // DAY * DAY,
+                                            self.checkpoint["next_day"] if self.daily else scan))
         for start in range(read_start, current, DAY):
             groups.update(self.read_revisions(start, min(start + DAY, current)))
         # Validate retained inputs before publishing any revision. An empty
@@ -242,7 +263,10 @@ class Worker:
             if (prior["observed"] > len(cohorts.start_evidence[hour]) or
                     prior["coverage_reason"] == "reported_gap" and hour not in cohorts.gaps):
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
-        self.check_evidence(cohorts.evidence, scanned_at - TIMELINE)
+        cutoff = scanned_at - TIMELINE
+        frozen = {h: total_row(group)["observed"] for h, group in groups.items() if h <= cutoff}
+        owners = self.check_evidence(cohorts.evidence, cutoff, frozen)
+        cohorts.resolve(owners, frozen)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
         lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
         next_hour = max(next_hour, earliest_hour)
