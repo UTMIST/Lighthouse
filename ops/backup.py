@@ -130,6 +130,7 @@ def pending_fields(pending, accepted, identity):
         raise ValueError("invalid intake ledger outbox JSON") from exc
     required = ("producer", "environment", "event_id", "component", "operation", "event_name")
     if (not isinstance(fields, dict) or fields.pop("accepted_ns", None) != accepted or
+            fields.get("traffic") not in ("live", "synthetic") or
             any(not isinstance(fields.get(key), str) or not fields[key] for key in required)):
         raise ValueError("invalid intake ledger outbox record")
     key = [fields[k] for k in ("producer", "environment", "event_id")]
@@ -139,6 +140,12 @@ def pending_fields(pending, accepted, identity):
 
 
 def check_observations(db):
+    # Only the receiver has the full checkout. The cold stream container
+    # mounts this script alone and never opens the source ledger.
+    from intake.events import RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput, scalar
+
+    raw_only = RAW_INTS | RAW_TEXT
+    allowed = set(TAGS) | TEXT | TIMELINE_INTS
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
     paused = db.execute("SELECT paused FROM pressure LIMIT 2").fetchall()
     if columns.get("identity") != 1 or paused not in ([(0,)], [(1,)]):
@@ -160,13 +167,24 @@ def check_observations(db):
             WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
         full = pending_fields(raw, accepted, identity)
         compact = pending_fields(timeline, accepted, identity)
+        if compact is not None:
+            # A timeline-only payload must still be writable when its raw
+            # sibling has already been acknowledged or expired.
+            if compact.keys() - allowed:
+                raise ValueError("invalid intake ledger outbox timeline fields")
+            for key, value in compact.items():
+                field = "intValue" if type(value) is int else "stringValue"
+                try:
+                    scalar(key, {field: value})
+                except BadInput as exc:
+                    raise ValueError("invalid intake ledger outbox timeline value") from exc
         # Both ledger versions hash the original observation before adding
         # accepted_ns. A compact payload alone cannot reproduce that digest.
         if full is not None:
             wire = json.dumps([stamp, full], sort_keys=True, separators=(",", ":"))
             if hashlib.sha256(wire.encode()).digest() != digest:
                 raise ValueError("intake ledger outbox digest mismatch")
-            if compact is not None and any(k not in full or full[k] != v for k, v in compact.items()):
+            if compact is not None and compact != {k: v for k, v in full.items() if k not in raw_only}:
                 raise ValueError("intake ledger outbox tiers disagree")
 
 
@@ -435,4 +453,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     main()
