@@ -248,6 +248,12 @@ class RotationTest(unittest.TestCase):
                 wal.write_bytes(valid + valid[32:64])
                 with self.assertRaisesRegex(ValueError, "ledger WAL tail"):
                     receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                # A mismatched salt does not make a truncated frame healthy.
+                partial = bytearray(valid[32:48])
+                partial[8] ^= 1
+                wal.write_bytes(valid + partial)
+                with self.assertRaisesRegex(ValueError, "ledger WAL tail"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
                 # A healthy base file must not mask committed, invalid pressure state.
                 with ledger.db:
                     ledger.db.execute("DELETE FROM pressure")

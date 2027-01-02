@@ -30,6 +30,8 @@ SERVICE_TIMEOUT = 75
 LEDGER = "intake/intake.sqlite3"
 DEFINITION = "definitions/misty.voice_loss.v1.txt"
 WAL_INDEX_VERSION = 3007000
+# SQLite can truncate a reused file mid-frame at intake/ledger.py's journal_size_limit.
+WAL_REUSE_LIMIT = 1024 * 1024
 
 
 class DigestReader:
@@ -112,6 +114,8 @@ def check_wal(db, path, archive, names):
         if not frames or end > size:
             raise ValueError("unreadable intake ledger WAL")
         if end < size:
+            if (size - end) % frame_size and size != WAL_REUSE_LIMIT:
+                raise ValueError("truncated intake ledger WAL tail")
             # A reused WAL can retain frames from older generations. One
             # damaged frame can also end SQLite recovery before later commits.
             # Check the salt of every remaining frame, even without an index.
