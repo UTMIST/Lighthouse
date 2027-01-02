@@ -19,7 +19,8 @@ class ArchiveRecovery(unittest.TestCase):
             for position in (first, through - DAY, through + 30 * DAY):
                 with state_db(tmp, "disposable-production") as db:
                     db.executemany("INSERT OR REPLACE INTO progress VALUES(?,?)",
-                                   [("first_hour", first), ("next_day", through), ("next_archive", position)])
+                                   [("first_hour", first), ("next_hour", through),
+                                    ("next_day", through), ("next_archive", position)])
                 with self.subTest(position=position), patch.dict("os.environ", ROLLUP_ARCHIVE_CONFIGURED="yes"), \
                         patch("rollups.__main__.Path") as path, patch("builtins.print") as report:
                     export_pending(store, tmp, "/archive", through)
@@ -40,7 +41,8 @@ class ArchiveRecovery(unittest.TestCase):
                                                  partial=False, metric_version=VERSION)]
             stream = "disposable-production"
             with state_db(tmp, stream) as db:
-                db.executemany("INSERT INTO progress VALUES(?,?)", [("first_hour", day), ("next_day", day + DAY)])
+                db.executemany("INSERT INTO progress VALUES(?,?)",
+                               [("first_hour", day), ("next_hour", day + DAY), ("next_day", day + DAY)])
 
             def export(configured="yes"):
                 with patch.dict("os.environ", {"ROLLUP_ARCHIVE_CONFIGURED": configured}), \

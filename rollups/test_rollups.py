@@ -421,6 +421,24 @@ class RollupTest(unittest.TestCase):
         self.assertEqual(row["coverage_reason"], "verified")
         self.assertEqual(self.latest(self.hour - HOUR)["coverage_reason"], "reported_gap")
 
+    def test_invalid_progress_cannot_publish_outside_enrollment(self):
+        with self.assertRaisesRegex(ValueError, "Unix epoch"):
+            self.tick(self.day, since=-1)
+        self.tick(self.day)
+        for key, offset in (("next_day", -DAY), ("next_day", -HOUR), ("next_day", DAY),
+                            ("next_hour", -HOUR), ("next_hour", 1), ("next_hour", 8 * DAY),
+                            ("first_hour", -1)):
+            with self.subTest(key=key, offset=offset):
+                with state_db(self.temp.name, "production") as db:
+                    db.execute("UPDATE progress SET ns=? WHERE key=?", (self.day + offset, key))
+                with self.assertRaisesRegex(ValueError, "enrollment cursor"):
+                    self.tick(self.deadline)
+                self.assertFalse(self.store.tables)
+                with state_db(self.temp.name, "production") as db:
+                    db.execute("UPDATE progress SET ns=? WHERE key=?", (self.day, key))
+        self.tick(self.deadline)
+        self.assertEqual(len(self.store.tables["service_days"]), 1)
+
     def test_legacy_cursor_gains_proofs_and_missing_state_cannot_reenroll_over_history(self):
         with state_db(self.temp.name, "production") as db:
             db.executemany("INSERT INTO progress VALUES(?,?)",

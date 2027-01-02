@@ -24,7 +24,6 @@ BACKUP_NAME = re.compile(r"lighthouse-\d{4}-\d{2}-\d{2}\.tar\Z")
 CHUNK = 1024 * 1024
 STREAMS = ("pilot", "staging", "production")
 HOUR = 3600 * 10**9
-DAY = 24 * HOUR
 STREAM_TIMEOUT = 600
 SERVICE_TIMEOUT = 75
 LEDGER = "intake/intake.sqlite3"
@@ -220,14 +219,12 @@ def check_ledger(archive, names, directory, scratch):
 
 def check_cursor(db):
     from rollups.archive import archive_cursor
+    from rollups.worker import enrollment
 
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise ValueError("cursor integrity check failed")
     state = dict(db.execute("SELECT key,ns FROM progress"))
-    first, hour, day = (state.get(k) for k in ("first_hour", "next_hour", "next_day"))
-    if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
-            first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
-        raise ValueError("inconsistent enrollment cursor")
+    first, hour, day = enrollment(state)
     archive_cursor(state)
     # Late IDs were added after trace and revision history. A failed first
     # scan may create empty tables before committing their counts.

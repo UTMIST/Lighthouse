@@ -16,6 +16,14 @@ REVISION_FIELDS = COUNT_KEYS + ("coverage_complete", "coverage_reason", "final",
 STREAM_TRAFFIC = {"pilot": "synthetic", "staging": "synthetic", "production": "live"}
 
 
+def enrollment(state):
+    first, hour, day = (state.get(k) for k in ("first_hour", "next_hour", "next_day"))
+    if (any(type(n) is not int or n < 0 for n in (first, hour, day)) or
+            first % HOUR or hour % HOUR or day % DAY or hour < first or not first // DAY * DAY <= day <= hour):
+        raise ValueError("inconsistent enrollment cursor")
+    return first, hour, day
+
+
 def revision_digest(fields, deployments):
     canonical = json.dumps([fields, deployments], sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(canonical).hexdigest()
@@ -109,6 +117,8 @@ class Worker:
         self.metric_tags = dict(self.tags, metric=VERSION, operation=OPERATION)
         self.publications = []
         self.checkpoint = dict(self.state.execute("SELECT key, ns FROM progress"))
+        if self.checkpoint:
+            enrollment(self.checkpoint)
 
     def save(self, **kwargs):
         for name, value in kwargs.items():
@@ -342,9 +352,11 @@ class Worker:
         current = now // HOUR * HOUR
         if "first_hour" not in self.checkpoint:
             first = (since if since is not None else current) // HOUR * HOUR
+            if first < 0:
+                raise ValueError("enrollment precedes the Unix epoch")
             if first > current:
                 raise ValueError("enrollment begins in the future")
-            if self.checkpoint or self.store.has_history(self.scope, self.daily):
+            if self.store.has_history(self.scope, self.daily):
                 raise RuntimeError("missing enrollment cursor for an existing rollup stream")
             self.save(first_hour=first, next_hour=first, next_day=first // DAY * DAY)
         first, next_hour = self.checkpoint["first_hour"], self.checkpoint["next_hour"]
@@ -352,6 +364,8 @@ class Worker:
             raise ValueError("enrollment already exists with a different first hour")
         if current < first:
             raise ValueError("clock precedes enrollment")
+        if next_hour > current:
+            raise ValueError("enrollment cursor ahead of current hour")
         if self.daily and self.checkpoint["next_day"] > first // DAY * DAY:
             previous = self.checkpoint["next_day"] - DAY
             if self.read_day(previous) is None:

@@ -41,6 +41,11 @@ To disable staging, stop the producer’s export, revoke its token with `python3
 
 Bootstrap creates the timeline table and all columns used for correlation and gap detection.
 If any are unavailable the tick fails before publishing counts or advancing the cursor.
+On resume the worker and backup receiver both check the cursor's UTC hour and
+day boundaries. The next day must fall between the enrollment day's midnight
+and the next unfinalized hour. The worker also stops if that hour is in the
+future. Check the clock and restore matching state before restarting.
+
 Each successful scan checkpoints fingerprints of the relevant receipts in the
 stream's SQLite cursor before writing hourly revisions. The worker stops if a
 previously seen receipt changes or disappears while its source hour is fully
