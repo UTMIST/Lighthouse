@@ -397,6 +397,60 @@ class RotationTest(unittest.TestCase):
                 ledger.db.close()
             receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
 
+    def test_reused_wal_at_current_and_legacy_size_limits(self):
+        for mib in (1, 4):
+            with self.subTest(mib=mib), tempfile.TemporaryDirectory() as tmp:
+                src = source(tmp)
+                dest = Path(tmp) / "backup"
+                active = Path(tmp) / "active"
+                ledger = Ledger(active)
+                try:
+                    limit = mib * 1024**2
+                    ledger.db.execute(f"PRAGMA journal_size_limit={limit}")
+                    ledger.db.execute("PRAGMA wal_autocheckpoint=0")
+                    stamp = ledger.clock()
+                    for i in range(32):
+                        ledger.reserve([(stamp, dict(producer="misty", environment="staging", traffic="synthetic",
+                                                    event_id=f"r{i}-{j}", event_name="capture.started",
+                                                    component="discord-bot", operation="recording"))
+                                        for j in range(256)])
+                        if Path(str(active) + "-wal").stat().st_size > limit:
+                            break
+                    if mib == 4:
+                        ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+                        ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
+                    # SQLite reuses a checkpointed WAL, cutting the stale
+                    # final frame at the configured journal size limit.
+                    ledger.db.execute("PRAGMA wal_checkpoint(FULL)")
+                    ledger.pressure(90)
+                    frame = 24 + ledger.db.execute("PRAGMA page_size").fetchone()[0]
+                    for suffix in ("", "-wal", "-shm"):
+                        shutil.copyfile(str(active) + suffix, src / (LEDGER + suffix))
+                finally:
+                    ledger.db.close()
+                wal = src / (LEDGER + "-wal")
+                valid = wal.read_bytes()
+                self.assertEqual(len(valid), limit)
+                self.assertNotEqual((limit - 32) % frame, 0)
+                result = receive(dest, 64 * CHUNK, candidate(src), "2026-01-01", "staging")
+                restore(dest / result["latest"], Path(tmp) / "restored")
+                recovered = Ledger(Path(tmp) / "restored" / LEDGER)
+                try:
+                    self.assertEqual(recovered.pressure(75), "paused")
+                    self.assertEqual(len(recovered.pending("raw")), 256)
+                finally:
+                    recovered.db.close()
+                # A matching salt in the retained tail still signals a lost
+                # current transaction. An arbitrary partial frame also fails.
+                damaged = bytearray(valid)
+                offset = 32 + ((limit - 32) // frame - 1) * frame + 8
+                damaged[offset:offset + 8] = valid[16:24]
+                for bad in (valid[:-1], damaged):
+                    wal.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, "ledger WAL tail"):
+                        receive(dest, 64 * CHUNK, candidate(src), "2026-01-02", "staging")
+                self.assertEqual([p.name for p in dest.glob("*.tar")], [result["latest"]])
+
     def test_enrollment_evidence_can_exceed_one_mib_but_must_be_consistent(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)
