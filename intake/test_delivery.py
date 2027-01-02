@@ -224,6 +224,23 @@ class Delivery(unittest.TestCase):
                     self.app.deliver()
                     self.assertEqual(ledger.drain(self.now)["pending"], 0)
 
+    def test_retry_scan_continues_through_healthy_pages_before_rechecking_damage(self):
+        ledger = self.app.ledger
+        for page in range(3):
+            ledger.reserve([(self.now, dict(self.rows[0][1], event_id=f"batch-{page}-{i}"))
+                            for i in range(MAX_RECORDS)])
+        with ledger.db as db:
+            db.execute("UPDATE observations SET timeline='{}' WHERE rowid=1")
+        with patch("server.send"):
+            with self.assertRaises(OutboxCorruption):
+                self.app.deliver()
+            self.assertTrue(self.app.deliver())
+            self.assertTrue(self.app.deliver())
+            self.assertEqual(ledger.drain(self.now)["pending"], 1)
+            self.assertFalse(self.app.deliver())  # end of the scan
+            with self.assertRaises(OutboxCorruption):
+                self.app.deliver()
+
     def test_corruption_isolated_to_the_damaged_tier_only(self):
         for damaged, healthy in (("raw", "timeline"), ("timeline", "raw")):
             rows = [(self.now, dict(self.rows[0][1], event_id=damaged))]

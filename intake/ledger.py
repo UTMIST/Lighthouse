@@ -169,14 +169,17 @@ class Ledger:
             except OutboxCorruption as exc:
                 if not retry:
                     raise
-                retry_errors.append(exc)
+                if not retry_errors:
+                    retry_errors.append(exc)
             else:
                 batch.append(row[:3])
         if retry:
-            if len(rows) == MAX_RECORDS and len(batch) < len(rows):
-                self.retry_after[tier] = (rows[-1][3], rows[-1][-1])
-            else:
+            # Acknowledged rows leave the queue. Keep the last damaged page
+            # behind us until we exhaust the backlog, even across clean pages.
+            if len(rows) < MAX_RECORDS:
                 self.retry_after.pop(tier, None)
+            elif len(batch) < len(rows):
+                self.retry_after[tier] = (rows[-1][3], rows[-1][-1])
         return batch
 
     def delivered(self, tier, keys):
