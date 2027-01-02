@@ -1,5 +1,6 @@
 """Lighthouse's bounded OTLP/HTTP JSON log projection."""
 
+import hashlib
 import re
 
 NS = 1_000_000_000
@@ -88,6 +89,11 @@ def timeline_eligible(fields):
         # receipt can report a gap, including a normally raw-only workflow mark.
         return fields["event_name"] in MISTY_TIMELINE_NAMES or fields.get("dropped_before", 0) > 0
     return fields["event_name"] in TIMELINE_NAMES
+
+
+def timeline_digest(stamp, payload):
+    # The serialized compact record includes the original acceptance time.
+    return hashlib.sha256(f"{stamp}:{payload}".encode()).digest()
 
 
 def validate_traffic(identity, traffic):

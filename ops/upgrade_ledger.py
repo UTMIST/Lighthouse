@@ -18,7 +18,8 @@ def upgrade(path, *, legacy_columns=False):
         db.commit()
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("ledger failed integrity check")
-        if legacy_columns and "timeline_required" not in {r[1] for r in db.execute("PRAGMA table_info(observations)")}:
+        columns = {r[1] for r in db.execute("PRAGMA table_info(observations)")}
+        if legacy_columns and not columns.intersection({"timeline_required", "timeline_digest"}):
             return "ledger already has legacy columns"
         if not legacy_columns and db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
             return "ledger already uses incremental reclamation"
@@ -28,10 +29,13 @@ def upgrade(path, *, legacy_columns=False):
         db.execute("PRAGMA synchronous=FULL")
         if legacy_columns:
             # Older intake versions insert seven positional values. Discard
-            # only the extra tier evidence before switching to that code.
+            # only the extra tier evidence and compact digest before switching.
             with db:
                 db.execute("BEGIN EXCLUSIVE")
-                db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
+                if "timeline_digest" in columns:
+                    db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+                if "timeline_required" in columns:
+                    db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
                 if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("ledger rollback verification failed")
             return "restored the seven original observation columns"

@@ -96,6 +96,25 @@ class Recovery(unittest.TestCase):
         self.assertEqual(ledger.db.execute("SELECT COUNT(*) FROM observations WHERE timeline_required IS NULL")
                          .fetchone(), (2,))
 
+    def test_eight_column_upgrade_does_not_certify_preexisting_compact_payloads(self):
+        ledger = self.open()
+        ledger.reserve([self.row("old")])
+        pending = ledger.pending("timeline")
+        ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
+        ledger.db.close()
+        ledger = self.open()
+        self.assertEqual(pending, ledger.pending("timeline"))
+        self.assertEqual(ledger.db.execute("SELECT timeline_digest FROM observations").fetchone(), (b"",))
+        ledger.reserve([self.row("old"), self.row("new")])
+        sizes = sorted(len(r[0]) for r in ledger.db.execute("SELECT timeline_digest FROM observations"))
+        self.assertEqual(sizes, [0, 32])
+        before = ledger.pending("timeline")
+        ledger.db.close()
+        upgrade(self.path, legacy_columns=True)
+        ledger = self.open()
+        self.assertEqual(before, ledger.pending("timeline"))
+        self.assertEqual(ledger.db.execute("SELECT DISTINCT timeline_digest FROM observations").fetchall(), [(b"",)])
+
     def test_upgrade_requires_idle_valid_ledger_and_scratch_space(self):
         with self.assertRaises(FileNotFoundError):
             upgrade(self.path)

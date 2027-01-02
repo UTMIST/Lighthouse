@@ -166,14 +166,14 @@ def pending_fields(pending, accepted, identity, *, compact):
 
 
 def check_observations(db):
-    from intake.events import MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW
+    from intake.events import MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_digest
 
     raw_only = RAW_INTS | RAW_TEXT
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
     paused = db.execute("SELECT paused FROM pressure LIMIT 2").fetchall()
     if columns.get("identity") != 1 or paused not in ([(0,)], [(1,)]):
         raise ValueError("invalid intake ledger state")
-    # The seven-column pre-upgrade ledger is still recoverable.
+    # Seven- and eight-column ledgers predate the compact checksum.
     invalid = """typeof(identity)!='blob' OR length(identity)!=32
         OR typeof(digest)!='blob' OR length(digest)!=32
         OR typeof(source_ns)!='integer' OR typeof(accepted_ns)!='integer'
@@ -184,16 +184,21 @@ def check_observations(db):
         OR (timeline IS NOT NULL AND typeof(timeline)!='text')"""
     if "timeline_required" in columns:
         invalid += " OR timeline_required NOT IN (0,1) OR (timeline_required=0 AND timeline IS NOT NULL)"
+    checksum = "timeline_digest" if "timeline_digest" in columns else "X''"
+    if "timeline_digest" in columns:
+        invalid += " OR (timeline IS NULL AND timeline_digest IS NOT NULL AND timeline_digest!=X'')"
     # Pending deliveries can expire between reservation and the cold backup.
     if db.execute(f"SELECT 1 FROM observations WHERE {invalid} LIMIT 1",
                   (MAX_SOURCE_LEAD, TIMELINE_WINDOW, RAW_WINDOW)).fetchone():
         raise ValueError("invalid intake ledger observation")
     # SQLite integrity_check cannot detect an unreadable pending delivery.
-    for identity, digest, stamp, accepted, raw, timeline in db.execute("""
-            SELECT identity,digest,source_ns,accepted_ns,raw,timeline FROM observations
+    for identity, digest, stamp, accepted, raw, timeline, saved in db.execute(f"""
+            SELECT identity,digest,source_ns,accepted_ns,raw,timeline,{checksum} FROM observations
             WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
         full = pending_fields(raw, accepted, identity, compact=False)
         compact = pending_fields(timeline, accepted, identity, compact=True)
+        if compact is not None and saved != b"" and saved != timeline_digest(stamp, timeline):
+            raise ValueError("intake ledger outbox timeline digest mismatch")
         # Both ledger versions hash the original observation before adding
         # accepted_ns. A compact payload alone cannot reproduce that digest.
         if full is not None:

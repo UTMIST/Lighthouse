@@ -124,12 +124,13 @@ class RotationTest(unittest.TestCase):
                 ledger.reserve([(ledger.clock(), dict(producer="misty", environment="pilot", traffic="synthetic",
                                                      event_id="retry", event_name="start", elapsed_ms=14,
                                                      component="test", operation="check", dropped_before=2))])
-                raw, timeline = ledger.db.execute("SELECT raw,timeline FROM observations").fetchone()
+                raw, timeline, digest = ledger.db.execute("SELECT raw,timeline,timeline_digest FROM observations").fetchone()
                 # Either tier can be acknowledged first. The compact tier omits
                 # elapsed_ms, so its identity survives without the full digest.
                 def set_pending(full, compact):
                     with ledger.db:
-                        ledger.db.execute("UPDATE observations SET raw=?, timeline=?", (full, compact))
+                        ledger.db.execute("UPDATE observations SET raw=?, timeline=?, timeline_digest=?",
+                                          (full, compact, digest if compact else None))
 
                 for pair in ((raw, timeline), (None, timeline), (raw, None)):
                     set_pending(*pair)
@@ -153,6 +154,44 @@ class RotationTest(unittest.TestCase):
                 ledger.db.close()
             self.assertEqual([p.name for p in dest.glob("*.tar")], ["lighthouse-2026-01-01.tar"])
 
+    def test_pending_timeline_has_its_own_checksum_until_delivery_or_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            ledger = Ledger(src / LEDGER)
+            try:
+                now = ledger.clock()
+                fields = dict(producer="misty", environment="staging", traffic="synthetic",
+                              component="discord-bot", operation="recording", event_id="event",
+                              event_name="capture.voice_lost", elapsed_ms=1)
+                keys = ledger.reserve([(now, fields)])
+                ledger.delivered("raw", keys)
+                data, checksum = ledger.db.execute("SELECT timeline,timeline_digest FROM observations").fetchone()
+                self.assertEqual(len(checksum), 32)
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                for payload, digest in ((data.replace("voice_lost", "drained"), checksum),
+                                        (data, bytes(32)), (data, None)):
+                    with ledger.db:
+                        ledger.db.execute("UPDATE observations SET timeline=?,timeline_digest=?", (payload, digest))
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "digest"):
+                        ledger.pending("timeline")
+                    with self.assertRaisesRegex(ValueError, "timeline digest"):
+                        receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                with ledger.db:
+                    ledger.db.execute("UPDATE observations SET timeline=?,timeline_digest=?", (data, checksum))
+                ledger.delivered("timeline", keys)
+                self.assertEqual(ledger.db.execute("SELECT timeline,timeline_digest FROM observations").fetchone(),
+                                 (None, None))
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                ledger.reserve([(now, dict(fields, event_id="missed"))])
+                ledger.clock = lambda: now + 7 * 86400 * 10**9
+                ledger.clean()
+                self.assertEqual(ledger.db.execute("SELECT timeline,timeline_digest,missed FROM observations").fetchall(),
+                                 [(None, None, 1)])
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-03", "staging")
+            finally:
+                ledger.db.close()
+
     def test_legacy_compact_gap_and_acceptance_must_survive_rotation(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)
@@ -165,6 +204,7 @@ class RotationTest(unittest.TestCase):
                               event_name="admitted", dropped_before=2, elapsed_ms=4)
                 keys = ledger.reserve([(now, fields)])
                 ledger.delivered("raw", keys)
+                ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                 data, = ledger.db.execute("SELECT timeline FROM observations").fetchone()
                 original = json.loads(data)
                 for day in ("2026-01-01", "2026-01-02"):
@@ -349,6 +389,7 @@ class RotationTest(unittest.TestCase):
                 for i in range(300):
                     ledger.pressure(10 if i % 2 else 90)
                 receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_digest")
                 ledger.db.execute("ALTER TABLE observations DROP COLUMN timeline_required")
             finally:
                 ledger.db.close()
