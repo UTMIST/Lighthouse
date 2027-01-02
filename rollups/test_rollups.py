@@ -1,6 +1,8 @@
+from contextlib import closing
 import copy
 from email.message import Message
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -622,6 +624,28 @@ class RollupTest(unittest.TestCase):
         self.assertFalse(self.store.read_days(self.day, self.day + DAY))
         with state_db(self.temp.name, "production") as db:
             self.assertEqual(dict(db.execute("SELECT * FROM progress"))["next_day"], self.day)
+
+    def test_timeline_query_preserves_trace_links_from_other_recording_markers(self):
+        reader = Influx.__new__(Influx)
+        rows = [event("a", "capture.started", self.hour, trace="shared"),
+                event("b", "capture.stop_requested", self.hour + 1, trace="shared"),
+                event(None, "capture.voice_lost", self.hour + 2, trace="shared"),
+                event("c", "capture.started", self.hour, trace="start", deployment="second"),
+                event("c", "link.posted", self.hour + 1, trace="linked"),
+                event(None, "capture.voice_lost", self.hour + 2, trace="linked", id="linked-loss")]
+        columns = [*rows[0], "dropped_before"]
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE logs(" + ",".join(columns) + ")")
+            db.executemany("INSERT INTO logs VALUES(" + ",".join("?" for _ in columns) + ")",
+                           ([row.get(key) for key in columns] for row in rows))
+            with patch.object(reader, "columns", return_value=set(columns)), \
+                    patch.object(reader, "query", side_effect=lambda tier, sql: [dict(r) for r in db.execute(sql)]), \
+                    patch.object(self.store, "timeline", reader.timeline):
+                self.tick(self.deadline)
+        groups = self.store.bounded("workload_hours", self.hour, self.hour + HOUR)
+        self.assertEqual({r["deployment"]: (r["affected"], r["unknown_outcome"])
+                          for r in groups if r["kind"] == "deployment"}, {"first": (0, 1), "second": (1, 0)})
 
     def test_empty_initialized_timeline_is_a_valid_result(self):
         reader = Influx.__new__(Influx)

@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .metric import DAY, INTERESTING, iso
+from .metric import DAY, INTERESTING, OPERATION, iso
 
 PAGE = 2048
 MAX_DRAIN_BYTES = 4096
@@ -152,7 +152,10 @@ class Influx:
             raise RuntimeError("unexpected timeline schema, missing " + str(sorted(needed - cols)))
         events = ",".join(string(name) for name in sorted(INTERESTING))
         select = "SELECT " + ",".join(f'"{field}"' for field in sorted(needed)) + " FROM logs WHERE "
-        select += scope + " AND (event_name IN (" + events + ") OR dropped_before > 0)"
+        # A marker can associate a trace with a recording without being
+        # a start or outcome itself. Those links also establish ambiguity.
+        select += (scope + " AND (event_name IN (" + events + ") OR dropped_before > 0"
+                   f" OR (operation={string(OPERATION)} AND support_ref IS NOT NULL AND trace_id IS NOT NULL))")
         while start < end:
             stop = min(start + DAY, end)
             base = f"{select} AND time >= {string(iso(start))} AND time < {string(iso(stop))}"
