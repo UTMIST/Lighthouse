@@ -76,6 +76,7 @@ python3 -m ops.restore_check
 | `python3 scripts/check_core_expiry.py` | Query-time expiry and measured physical cleanup in a capped Core instance |
 | `python3 scripts/check_pressure.py` | Storage hysteresis, physical SQLite reclamation and delivery recovery on capped filesystems |
 | `python3 -m unittest intake.test_recovery` | [Ledger upgrade](ops/README.md#ledger-capacity-and-upgrades), expiry and recovery with an undelivered timeline |
+| From Misty, run `.venv/bin/python scripts/telemetry/verify_lighthouse.py --lighthouse ../Lighthouse` | Replay Misty's SDK receipts in [the ingestion fixture](pilot/misty_ingest.py), reject a missing voice-loss receipt and recover the original hour. Add `--collector /path/to/misty/otelcol-contrib --native /path/to/lighthouse/otelcol-contrib /path/to/influxdb3` for [the disposable native check](pilot/misty_native.py). |
 | `python3 pilot/misty_outage.py` | Misty's recording handlers save a fixture and post a link during a simulated telemetry outage. Requires a sibling Misty checkout and its test dependencies |
 | `python3 -m unittest discover -s intake` | Recording markers, source-time retention, identity, acknowledgements and retry after restart |
 | `python3 -m unittest rollups.test_rollups rollups.test_responses rollups.test_archive_recovery ops.test_backup scripts.test_bootstrap` | Late arrivals, acknowledgements, archive recovery, backup rotation and token separation |
