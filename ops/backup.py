@@ -114,6 +114,16 @@ def check_wal(db, path, archive, names):
         size = path.stat().st_size
         if not frames or end > size:
             raise ValueError("unreadable intake ledger WAL")
+        if LEDGER + "-shm" in names:
+            # Equal frame counts can belong to different commits. SQLite
+            # copies the salts verbatim, but stores the final frame's two
+            # big-endian checksums in the index machine's native byte order.
+            with path.open("rb") as wal:
+                wal.seek(end - frame_size + 8)
+                commit = wal.read(16)
+            checksum = b"".join(int.from_bytes(header[i:i + 4], order).to_bytes(4, "big") for i in (24, 28))
+            if commit != header[32:40] + checksum:
+                raise ValueError("intake ledger WAL commit disagrees with its cold index")
         if end < size:
             if (size - end) % frame_size and size not in WAL_REUSE_LIMITS:
                 raise ValueError("truncated intake ledger WAL tail")

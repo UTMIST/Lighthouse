@@ -307,6 +307,44 @@ class RotationTest(unittest.TestCase):
             finally:
                 ledger.db.close()
 
+    def test_matching_frame_counts_cannot_hide_a_stale_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            active = Path(tmp) / "active"
+            ledger = Ledger(active)
+            try:
+                for key in ("first", "second"):
+                    ledger.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    ledger.reserve([(ledger.clock(), dict(producer="misty", environment="staging",
+                                                          traffic="synthetic", event_id=key, event_name="start",
+                                                          component="test", operation="check"))])
+                    if key == "first":
+                        previous = Path(str(active) + "-wal").read_bytes()
+                for suffix in ("", "-shm", "-wal"):
+                    shutil.copyfile(str(active) + suffix, src / (LEDGER + suffix))
+            finally:
+                ledger.db.close()
+            result = receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+            # This older, independently valid generation recovers only the
+            # first observation despite having exactly as many committed frames.
+            wal = src / (LEDGER + "-wal")
+            current = wal.read_bytes()
+            self.assertEqual(len(previous), len(current))
+            wal.write_bytes(previous)
+            with self.assertRaisesRegex(ValueError, "ledger WAL"):
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            self.assertEqual([p.name for p in dest.glob("*.tar")], [result["latest"]])
+            # A rebuilt index for the correct generation remains valid.
+            wal.write_bytes(current)
+            (src / (LEDGER + "-shm")).unlink()
+            db = sqlite3.connect(src / LEDGER)
+            try:
+                self.assertEqual(db.execute("SELECT count(*) FROM observations").fetchone(), (2,))
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            finally:
+                db.close()
+
     def test_wal_without_index_cannot_hide_a_later_transaction_behind_one_bad_salt(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)
