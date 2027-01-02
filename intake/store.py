@@ -3,10 +3,12 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from urllib import error, request
+from http.client import HTTPException
 
+from delivery import send
 from events import RAW_INTS, RAW_TEXT, SYMBOL, TAGS, TEXT, TIMELINE_INTS, array, uint, BadInput
 
+CORE = "http://influxdb:8181"
 TIERS = {"/raw/v1/logs": "raw", "/timeline/v1/logs": "timeline"}
 
 
@@ -66,13 +68,10 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, BadInput):
             self.send_error(400, "invalid internal log")
             return
-        url = f"http://influxdb:8181/api/v3/write_lp?db=lighthouse_{tier}&precision=nanosecond&accept_partial=false"
-        req = request.Request(url, data, {"Authorization": "Bearer " + self.server.token,
-                                          "Content-Type": "text/plain"})
+        url = f"{CORE}/api/v3/write_lp?db=lighthouse_{tier}&precision=nanosecond&accept_partial=false"
         try:
-            with request.urlopen(req, timeout=5) as resp:
-                resp.read()
-        except (OSError, error.URLError):
+            send(url, data, core_token=self.server.token)
+        except (OSError, HTTPException):
             self.send_error(503, "Core write failed")
             return
         self.send_response(200)

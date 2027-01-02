@@ -29,6 +29,18 @@ def midnight(day):
     return timestamp(day.isoformat() + "T00:00:00Z")
 
 
+def archive_cursor(state):
+    """Only the first export can begin partway through a month."""
+    first = state["first_hour"]
+    if "next_archive" not in state:
+        return first
+    cursor = state["next_archive"]
+    if (type(cursor) is not int or not first < cursor <= state["next_day"] or
+            cursor != midnight(dates(iso(cursor)[:7])[0])):
+        raise ValueError("invalid archive cursor")
+    return cursor
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

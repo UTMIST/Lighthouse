@@ -5,17 +5,20 @@ import json
 from pathlib import Path
 import secrets
 import shutil
-import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .backup import PARTS, receive, restore, stream
+from rollups.worker import state_db
 
 IMAGE = "influxdb:3.12.3-core"
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "intake"))
+from ledger import Ledger
 
 
 @contextmanager
@@ -61,11 +64,19 @@ def run():
             (src / part).mkdir(parents=True)
         definition = "misty.voice_loss.v1.txt"
         shutil.copyfile(ROOT / "rollups/definitions" / definition, src / "definitions" / definition)
-        ledger = sqlite3.connect(src / "intake/intake.sqlite3")
-        ledger.execute("CREATE TABLE rehearsal(event_id TEXT)")
-        ledger.close()
+        ledger = Ledger(src / "intake/intake.sqlite3")
+        try:
+            ledger.reserve([(time.time_ns(), dict(producer="misty", environment="pilot", traffic="synthetic",
+                                                  event_id="rehearsal", event_name="start",
+                                                  component="test", operation="check"))])
+            pending = {tier: ledger.pending(tier) for tier in ("raw", "timeline")}
+        finally:
+            ledger.db.close()
         cutoff = datetime.now(timezone.utc) - timedelta(days=45)
         ns = int(cutoff.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 10**9
+        with state_db(src / "rollups", "lighthouse-production") as db:
+            db.executemany("INSERT INTO progress VALUES(?,?)",
+                           [("first_hour", ns), ("next_hour", ns + 86400 * 10**9), ("next_day", ns + 86400 * 10**9)])
         with core(src / "core", admin, token) as request:
             for tier, retention in (("hourly", "30d"), ("daily", None)):
                 payload = {"db": "lighthouse_" + tier}
@@ -81,13 +92,20 @@ def run():
             with tempfile.TemporaryFile() as wire:
                 stream(src, wire)
                 wire.seek(0)
-                recovery = receive(dest, 64 * 1024**2, wire, day)
+                recovery = receive(dest, 64 * 1024**2, wire, day, "production")
         if len(list(dest.glob("*.tar"))) != 2:
             raise RuntimeError("rotation did not keep the latest two recovery points")
         restored = tmp / "isolated"
         restore(dest / recovery["latest"], restored)
         if (restored / "definitions" / definition).read_bytes() != (src / "definitions" / definition).read_bytes():
             raise RuntimeError("definition mismatch")
+        ledger = Ledger(restored / "intake/intake.sqlite3")
+        try:
+            for tier, rows in pending.items():
+                if len(rows) != 1 or ledger.pending(tier) != rows:
+                    raise RuntimeError("restored intake outbox mismatch")
+        finally:
+            ledger.db.close()
         with core(restored / "core", admin, token) as request:
             def sql(tier, q):
                 return json.loads(request("/api/v3/query_sql?" + urlencode(

@@ -1,6 +1,7 @@
 services:
   backup-stream:
     profiles: [maintenance]
+    init: true
     image: python:3.13-alpine
     command: [python, -B, /app/backup.py, stream]
     network_mode: none

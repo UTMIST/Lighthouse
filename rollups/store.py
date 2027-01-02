@@ -6,11 +6,48 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .metric import DAY, INTERESTING, iso
+from .metric import DAY, INTERESTING, OPERATION, iso
 
 PAGE = 2048
+MAX_DRAIN_BYTES = 4096
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Both peers are configured private origins. Never forward a token to another
+# origin or interpret a redirected response as proof of a successful write.
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate response field")
+    return result
+
+
+def read_response(response, *, empty=False, limit=None):
+    lengths = response.headers.get_all("Content-Length", [])
+    transfer = response.headers.get_all("Transfer-Encoding", [])
+    if (len(lengths) > 1 or lengths and not re.fullmatch(r"[0-9]{1,19}", lengths[0]) or
+            transfer and (lengths or len(transfer) != 1 or transfer[0].lower() != "chunked")):
+        raise ValueError("ambiguous response framing")
+    if empty:
+        if transfer or lengths and int(lengths[0]) or response.read(1):
+            raise ValueError("expected empty Core acknowledgement")
+        return b""
+    encodings = response.headers.get_all("Content-Encoding", ["identity"])
+    if len(encodings) != 1 or encodings[0].lower() != "identity":
+        raise ValueError("unexpected response encoding")
+    data = response.read() if limit is None else response.read(limit + 1)
+    if (limit is not None and len(data) > limit) or (lengths and int(lengths[0]) != len(data)):
+        raise ValueError("invalid response size")
+    return data
 
 
 def string(value):
@@ -57,19 +94,21 @@ class Influx:
             raise ValueError("invalid database prefix")
         self.token = Path(os.getenv("INFLUX_TOKEN_FILE", "/run/secrets/influx-token")).read_text().strip()
 
-    def request(self, path, payload, content_type):
+    def request(self, path, payload, content_type, expected=200):
         request = Request(self.url + path, data=payload,
                           headers={"Authorization": "Bearer " + self.token, "Content-Type": content_type})
         try:
             with urlopen(request, timeout=90) as response:
-                return response.read()
+                if response.status != expected:
+                    raise RuntimeError(f"unexpected Core HTTP status {response.status}")
+                return read_response(response, empty=expected == 204)
         except HTTPError as error:
-            reason = error.read(1200).decode(errors="replace")
-            raise RuntimeError(f"InfluxDB HTTP {error.code}: {reason}") from error
+            error.close()
+            raise RuntimeError(f"InfluxDB HTTP {error.code}") from error
 
     def query(self, tier, sql):
         body = json.dumps({"db": f"{self.prefix}_{tier}", "q": sql, "format": "json"}).encode()
-        rows = json.loads(self.request("/api/v3/query_sql", body, "application/json"))
+        rows = json.loads(self.request("/api/v3/query_sql", body, "application/json"), object_pairs_hook=unique_fields)
         if not isinstance(rows, list):
             raise ValueError("unexpected SQL result")
         return rows
@@ -81,12 +120,19 @@ class Influx:
 
     def write(self, tier, points):
         params = urlencode({"db": f"{self.prefix}_{tier}", "precision": "nanosecond", "accept_partial": "false"})
-        self.request("/api/v3/write_lp?" + params, "\n".join(line(p) for p in points).encode(), "text/plain; charset=utf-8")
+        self.request("/api/v3/write_lp?" + params, "\n".join(line(p) for p in points).encode(),
+                     "text/plain; charset=utf-8", expected=204)
 
     def drained_through(self, through_ns):
         url = self.intake + "/internal/drain?" + urlencode({"through_ns": through_ns})
         with urlopen(url, timeout=10) as response:
-            status = json.load(response)
+            if (response.status != 200 or len(response.headers.get_all("Content-Type", [])) != 1 or
+                    response.headers.get_content_type() != "application/json"):
+                raise ValueError("unexpected intake drain response")
+            data = read_response(response, limit=MAX_DRAIN_BYTES)
+            status = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+        if not isinstance(status, dict) or status.keys() != {"pending", "oldest_pending_ns"}:
+            raise ValueError("invalid intake drain fields")
         pending, oldest = status["pending"], status["oldest_pending_ns"]
         if type(pending) is not int or pending < 0:
             raise ValueError("invalid intake drain count")
@@ -98,16 +144,18 @@ class Influx:
 
     def timeline(self, start, end, scope):
         cols = self.columns("timeline", "logs")
-        if not cols:
-            return
-        needed = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns", "event_name"}
+        # Bootstrap pre-creates this schema, even before the first receipt.
+        # An unavailable column is different from a nullable field on one event.
+        needed = {"time", "event_id", "producer", "environment", "traffic", "accepted_ns",
+                  "event_name", "operation", "support_ref", "trace_id", "deployment", "dropped_before"}
         if needed - cols:
             raise RuntimeError("unexpected timeline schema, missing " + str(sorted(needed - cols)))
-        fields = cols & (needed | {"support_ref", "trace_id", "deployment", "dropped_before"})
         events = ",".join(string(name) for name in sorted(INTERESTING))
-        select = "SELECT " + ",".join(f'"{field}"' for field in sorted(fields)) + " FROM logs WHERE "
-        select += scope + " AND (event_name IN (" + events + ")"
-        select += " OR dropped_before > 0)" if "dropped_before" in cols else ")"
+        select = "SELECT " + ",".join(f'"{field}"' for field in sorted(needed)) + " FROM logs WHERE "
+        # A marker can associate a trace with a recording without being
+        # a start or outcome itself. Those links also establish ambiguity.
+        select += (scope + " AND (event_name IN (" + events + ") OR dropped_before > 0"
+                   f" OR (operation={string(OPERATION)} AND support_ref IS NOT NULL AND trace_id IS NOT NULL))")
         while start < end:
             stop = min(start + DAY, end)
             base = f"{select} AND time >= {string(iso(start))} AND time < {string(iso(stop))}"
@@ -121,6 +169,13 @@ class Influx:
                 t, event_id = string(last["time"]), string(last["event_id"])
                 cursor = f" AND (time > {t} OR (time = {t} AND event_id > {event_id}))"
             start = stop
+
+    def has_history(self, scope, daily):
+        if self.columns("hourly", "workload_hours"):
+            if self.query("hourly", f"SELECT time FROM workload_hours WHERE {scope} LIMIT 1"):
+                return True
+        return bool(daily and self.columns("daily", "service_days") and
+                    self.query("daily", "SELECT time FROM service_days WHERE producer='misty' LIMIT 1"))
 
     def read_hours(self, start, end, scope, table="workload_hours"):
         if table not in {"workload_hours", "coverage_hours", "late_arrivals"}:
