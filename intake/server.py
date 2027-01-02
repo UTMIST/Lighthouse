@@ -83,13 +83,13 @@ class Intake:
         with self.export_lock:
             failed = False
             full = False
-            corruption = None
+            errors = []
             for tier in ("timeline", "raw"):
                 try:
-                    batch = self.ledger.pending(tier, keys)
+                    batch = self.ledger.pending(tier, keys, retry_errors=errors)
                 except OutboxCorruption as exc:
-                    # Keep the damaged batch queued and try the other tier.
-                    corruption = exc
+                    # An explicit request fails as a batch for this tier.
+                    errors.append(exc)
                     continue
                 if not batch:
                     continue
@@ -103,8 +103,8 @@ class Intake:
                     failed = True
                     continue
                 self.ledger.delivered(tier, [k for k, _, _ in batch])
-            if corruption is not None:
-                raise corruption
+            if errors:
+                raise errors[0]
             if failed:
                 raise OSError("unconfirmed storage write")
             if keys is not None:

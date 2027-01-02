@@ -13,8 +13,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery import MAX_ACK, check_collector, send
-from events import BadInput, DAY
-from ledger import Ledger
+from events import BadInput, DAY, MAX_RECORDS
+from ledger import Ledger, OutboxCorruption
 from server import Intake, TIER_URLS
 
 
@@ -169,6 +169,38 @@ class Delivery(unittest.TestCase):
             self.app.deliver(self.rows)
             export.assert_called_once()
             self.assertEqual(export.call_args.args[0], TIER_URLS["raw"])
+
+    def test_background_retry_passes_corruption_without_confirming_it(self):
+        ledger = self.app.ledger
+        for size in (1, MAX_RECORDS):
+            with self.subTest(damaged=size):
+                rows = [(self.now, dict(self.rows[0][1], event_id=f"row-{size}-{i}"))
+                        for i in range(MAX_RECORDS + 2)]
+                keys = ledger.reserve(rows[:MAX_RECORDS]) + ledger.reserve(rows[MAX_RECORDS:])
+                ledger.delivered("raw", keys)
+                with ledger.db as db:
+                    originals = db.execute("SELECT timeline,identity FROM observations ORDER BY rowid DESC LIMIT ?",
+                                           (len(keys),)).fetchall()
+                    db.executemany("UPDATE observations SET timeline='{}' WHERE identity=?",
+                                   [(key,) for key in keys[:size]])
+                with patch("server.send") as export:
+                    with self.assertRaises(OutboxCorruption):
+                        self.app.deliver([rows[0], rows[-1]])
+                    export.assert_not_called()
+                    with self.assertRaises(OutboxCorruption):
+                        self.app.deliver()
+                    self.app.deliver()
+                    sent = [json.loads(call.args[1])["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                            for call in export.call_args_list]
+                    self.assertEqual(sum(map(len, sent)), len(keys) - size)
+                    self.assertEqual(ledger.drain(self.now)["pending"], size)
+                    self.assertEqual(db.execute("SELECT count(*) FROM observations WHERE timeline='{}'").fetchone(),
+                                     (size,))
+                    # Repair must be retried even after a whole faulty page.
+                    with db:
+                        db.executemany("UPDATE observations SET timeline=? WHERE identity=?", originals[-size:])
+                    self.app.deliver()
+                    self.assertEqual(ledger.drain(self.now)["pending"], 0)
 
     def test_corruption_isolated_to_the_damaged_tier_only(self):
         for damaged, healthy in (("raw", "timeline"), ("timeline", "raw")):

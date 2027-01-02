@@ -60,6 +60,7 @@ class Ledger:
     def __init__(self, path, clock=time.time_ns):
         self.clock = clock
         self.lock = threading.Lock()
+        self.retry_after = {}
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.create_function("legacy_checksum", 6, legacy_checksum)
         self.db.executescript("""
@@ -137,21 +138,40 @@ class Ledger:
                 keys.append(key)
         return keys
 
-    def pending(self, tier, keys=None):
+    def pending(self, tier, keys=None, *, retry_errors=None):
         assert tier in ("raw", "timeline")
         window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
         checksum = "digest" if tier == "raw" else TIMELINE_CHECKSUM
-        query = (f"SELECT identity,source_ns,{tier},accepted_ns,{checksum} FROM observations "
+        query = (f"SELECT identity,source_ns,{tier},accepted_ns,{checksum},rowid FROM observations "
                  f"WHERE {tier} IS NOT NULL AND source_ns>?")
         params = [self.clock() - window]
         if keys is not None:
             query += " AND identity IN (" + ",".join("?" for _ in keys) + ")"
             params.extend(keys)
+        # Only the serialized background exporter can skip damaged rows.
+        # The cursor is a scan hint, never evidence of delivery.
+        retry = keys is None and retry_errors is not None
+        if retry and tier in self.retry_after:
+            query += " AND (accepted_ns,rowid)>(?,?)"
+            params.extend(self.retry_after[tier])
         with self.lock:
-            rows = self.db.execute(query + " ORDER BY accepted_ns LIMIT ?", [*params, MAX_RECORDS]).fetchall()
+            rows = self.db.execute(query + " ORDER BY accepted_ns,rowid LIMIT ?", [*params, MAX_RECORDS]).fetchall()
+        batch = []
         for row in rows:
-            verify_pending(tier, *row)
-        return [row[:3] for row in rows]
+            try:
+                verify_pending(tier, *row[:-1])
+            except OutboxCorruption as exc:
+                if not retry:
+                    raise
+                retry_errors.append(exc)
+            else:
+                batch.append(row[:3])
+        if retry:
+            if len(rows) == MAX_RECORDS and len(batch) < len(rows):
+                self.retry_after[tier] = (rows[-1][3], rows[-1][-1])
+            else:
+                self.retry_after.pop(tier, None)
+        return batch
 
     def delivered(self, tier, keys):
         assert tier in ("raw", "timeline")
