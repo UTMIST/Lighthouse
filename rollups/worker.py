@@ -211,13 +211,17 @@ class Worker:
         # with two timeline windows as a hard limit during prolonged outages.
         day = (pending_cutoff - TIMELINE) // DAY * DAY
         owners = {}
+        # Newest first so a retained retry also keeps its earlier owner
+        # after both starts leave the timeline on different UTC days.
         expired = self.state.execute("""
             SELECT fingerprint,hour,owner FROM evidence WHERE hour<=? AND hour>? AND owner IS NOT NULL
+            ORDER BY hour DESC
         """, (cutoff, cutoff - TIMELINE))
         orphaned = []
         for key, hour, owner in expired:
             if frozen.get(hour) and (hour >= day or owner in active):
-                owners[owner] = min(owners.get(owner, hour), hour)
+                active.add(owner)
+                owners[owner] = hour
             else:
                 orphaned.append((key,))
         # On the first upgraded scan only the surviving tail can identify

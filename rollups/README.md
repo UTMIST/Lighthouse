@@ -57,8 +57,9 @@ through the inclusive deadline for the gap's source hour.
 
 The cursor stores hashes instead of plaintext recording and trace IDs. Each
 tick retires ordinary receipt fingerprints as their source hours begin to expire.
-Start fingerprints remain through expiry of their UTC day. A visible retry
-or an outstanding intake reservation can keep ownership across midnight.
+Start fingerprints remain through expiry of their UTC day. A retry in the
+timeline or cursor, or an outstanding intake reservation, can keep the
+original owner across midnight even after both starts leave the timeline.
 Owners expire no later than 14 days after the source hour.
 
 The cursor keeps one row per distinct pair of trace and reference hashes.

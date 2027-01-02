@@ -211,6 +211,28 @@ class RollupTest(unittest.TestCase):
             self.assertEqual(self.latest(second, stream)["observed"], 0)
         self.assertEqual([r["observed"] for r in self.store.read_days(self.day, self.day + 2 * DAY)], [1, 0])
 
+    def test_expired_midnight_retry_cannot_claim_an_unrelated_recording(self):
+        midnight = self.day + DAY
+        later = self.hour + DAY
+        for stream, traffic in (("production", "live"), ("staging", "synthetic")):
+            tags = dict(environment=stream, traffic=traffic)
+            self.store.events = [event("a", "capture.started", midnight - SECOND, **tags),
+                                 event("a", "capture.started", midnight + 1, **tags),
+                                 event("b", "capture.started", midnight + 2, **tags),
+                                 event("c", "capture.started", later, **tags),
+                                 event("c", "capture.voice_lost", later + SECOND, midnight + TIMELINE, **tags)]
+            self.tick(self.hour + DAY, stream)
+            self.tick(self.deadline + HOUR, stream)
+            # Neither start for A is visible. B owns the only recording
+            # counted in the second hour, even after restarting the worker.
+            self.tick(midnight + TIMELINE + SECOND, stream)
+            self.tick(midnight + TIMELINE + HOUR, stream)
+            self.assertEqual([self.latest(h, stream)["observed"] for h in (self.hour, midnight)], [1, 1])
+            self.assertEqual(self.latest(later, stream)["affected"], 1)
+            result = self.tick(midnight + TIMELINE + DAY, stream)
+            self.assertEqual(result["evidence_count"], 0)
+        self.assertEqual([r["affected"] for r in self.store.read_days(self.day, midnight + DAY)], [0, 1])
+
     def test_expiry_cannot_turn_an_ambiguous_trace_into_a_voice_loss(self):
         later = self.day + DAY
         for stream, traffic in (("staging", "synthetic"), ("production", "live")):
