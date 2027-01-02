@@ -177,14 +177,16 @@ class Worker:
         oldest_deadline = scan + HOUR + CORRECTION
         self.state.execute("DELETE FROM trace_refs WHERE hour<?", (oldest_deadline - TRACE_WINDOW,))
         # Older draft cursors combined different source hours for a pair.
-        # Rebuild fully visible hours from the checked timeline. Preserve
-        # older associations conservatively where the originals can expire.
+        # Never invent a link between two clocks or discard an expired one.
         key = [r[1] for r in self.state.execute("PRAGMA table_info(trace_refs)") if r[5]]
         if key == ["trace", "ref"]:
-            self.state.execute("ALTER TABLE trace_refs RENAME TO old_trace_refs")
+            for trace, ref, accepted, hour in self.state.execute("SELECT * FROM trace_refs"):
+                links = cohorts.trace_refs.get(trace, {}).get(ref, {})
+                if hour not in links or accepted not in links.values():
+                    raise RuntimeError("cannot rebuild trace history without the original timeline")
+            # The history transaction rolls back if evidence verification fails.
+            self.state.execute("DROP TABLE trace_refs")
             self.state.execute(TRACE_TABLE)
-            self.state.execute("INSERT INTO trace_refs SELECT * FROM old_trace_refs WHERE hour<=?", (scan,))
-            self.state.execute("DROP TABLE old_trace_refs")
         elif key != ["trace", "ref", "hour"]:
             raise RuntimeError("unexpected trace history schema")
         prior = {}

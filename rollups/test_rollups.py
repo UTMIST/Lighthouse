@@ -303,20 +303,27 @@ class RollupTest(unittest.TestCase):
         self.assertEqual({r["deployment"]: r["affected"] for r in rows if r["kind"] == "deployment"},
                          {"retry": 0, "control": 1})
 
-    def test_pair_cursor_upgrade_rebuilds_retained_links_and_preserves_expired_ones(self):
+    def test_pair_cursor_upgrade_requires_the_original_links(self):
         later = self.day + TIMELINE
-        self.store.events = [event("old", "capture.started", self.day, trace="shared"),
-                             event("new", "capture.started", later, trace="shared"),
-                             event("new", "capture.drained", later + HOUR, trace="shared")]
-        self.tick(self.day + HOUR)
+        self.store.events = [event("a", "capture.started", self.day, trace="shared"),
+                             event("a", "capture.drained", self.day + HOUR, trace="shared")]
+        self.tick(self.day + 2 * HOUR)
         with state_db(self.temp.name, "production") as db:
             db.execute("ALTER TABLE trace_refs RENAME TO sample")
             db.execute("""CREATE TABLE trace_refs(trace BLOB, ref BLOB, accepted_ns INTEGER,
                           hour INTEGER, PRIMARY KEY(trace,ref)) WITHOUT ROWID""")
-            db.execute("INSERT INTO trace_refs SELECT * FROM sample")
+            db.execute("INSERT INTO trace_refs SELECT trace,ref,min(accepted_ns),max(hour) FROM sample GROUP BY trace,ref")
+            db.execute("UPDATE progress SET ns=1 WHERE key='trace_count'")
             db.execute("DROP TABLE sample")
-        self.assertEqual(self.tick(later + 2 * HOUR)["trace_count"], 3)
-        self.assertEqual(self.tick(later + 3 * HOUR)["trace_count"], 3)
+            before = list(db.iterdump())
+        # The most recent marker remains visible, but an older acceptance
+        # cannot be assigned to it. A failed migration must be reversible.
+        with self.assertRaisesRegex(RuntimeError, "trace history"):
+            self.tick(later + SECOND)
+        with state_db(self.temp.name, "production") as db:
+            self.assertEqual(list(db.iterdump()), before)
+        self.assertEqual(self.tick(self.day + 3 * HOUR)["trace_count"], 2)
+        self.assertEqual(self.tick(later + SECOND)["trace_count"], 2)
 
     def test_third_trace_reference_still_conflicts_after_earlier_links_expire(self):
         later = self.day + 9 * DAY

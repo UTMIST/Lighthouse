@@ -91,11 +91,13 @@ retain peak file size.
 Existing cursors gain any missing history tables on their first successful scan. During
 upgrade the worker can check prior start counts, reported gaps and finalized
 hours, but it cannot prove individual receipts already lost before that scan.
-On upgrade from a cursor with one row per trace and reference pair, the
-worker rebuilds fully visible hours from the timeline. For hours already
-expiring it keeps the old combined timestamps, which can overstate ambiguity.
-Links missing from both sources cannot be recovered. Check reused traces
-against an intact recovery point. Upgrade with a known-good timeline and back
+An earlier development version kept one row per trace and reference pair.
+The worker rebuilds those links by hour only when the timeline still contains
+the saved acceptance and latest source hour. If either is missing, the tick
+stops and leaves the cursor intact. Restore a matching snapshot with the
+original evidence before resuming. Disposable rehearsals can instead start
+with a new database prefix and cursor. A progress-only cursor has no trace
+links to migrate. Upgrade with a known-good timeline and back
 up the cursor with Core. Run the first upgraded tick before the earliest
 start in any still-open UTC day expires. A legacy cursor lacks the identities
 needed to deduplicate later starts against already missing references.
