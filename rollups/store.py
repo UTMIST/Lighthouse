@@ -41,6 +41,9 @@ def read_response(response, *, empty=False, limit=None):
         if transfer or lengths and int(lengths[0]) or response.read(1):
             raise ValueError("expected empty Core acknowledgement")
         return b""
+    encodings = response.headers.get_all("Content-Encoding", ["identity"])
+    if len(encodings) != 1 or encodings[0].lower() != "identity":
+        raise ValueError("unexpected response encoding")
     data = response.read() if limit is None else response.read(limit + 1)
     if (limit is not None and len(data) > limit) or (lengths and int(lengths[0]) != len(data)):
         raise ValueError("invalid response size")

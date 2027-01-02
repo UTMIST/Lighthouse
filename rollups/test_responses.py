@@ -50,6 +50,8 @@ class Responses(unittest.TestCase):
     def test_ambiguous_framing_or_nonempty_core_write_stops_the_reader(self):
         with patch("rollups.store.urlopen") as send:
             for pairs in [[("Content-Length", "999")], [("Content-Length", "bad")],
+                          [("Content-Encoding", "gzip")],
+                          [("Content-Encoding", "identity"), ("Content-Encoding", "identity")],
                           [("Content-Length", "37"), ("Content-Length", "37")],
                           [("Content-Length", "37"), ("Transfer-Encoding", "chunked")],
                           [("Content-Type", "application/json")]]:

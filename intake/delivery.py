@@ -26,7 +26,9 @@ def check_framing(response, *, empty=False):
 
 
 def check_collector(response):
+    encodings = response.headers.get_all("Content-Encoding", ["identity"])
     if (response.status != 200 or len(response.headers.get_all("Content-Type", [])) != 1 or
+            len(encodings) != 1 or encodings[0].lower() != "identity" or
             response.headers.get_content_type() != "application/json"):
         raise OSError("unexpected Collector response")
     check_framing(response)

@@ -98,6 +98,8 @@ class Delivery(unittest.TestCase):
 
     def test_conflicting_or_nonempty_acknowledgements_are_not_confirmations(self):
         for headers in [[("Content-Length", "2"), ("Content-Length", "2")],
+                        [("Content-Encoding", "gzip")],
+                        [("Content-Encoding", "identity"), ("Content-Encoding", "identity")],
                         [("Content-Length", "2"), ("Transfer-Encoding", "chunked")],
                         [("Content-Length", "-1")], [("Transfer-Encoding", "unknown")],
                         [("Content-Type", "application/json")]]:
