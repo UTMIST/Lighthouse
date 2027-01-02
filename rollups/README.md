@@ -117,6 +117,12 @@ ORDER BY h.time, h.deployment
 
 Use `kind='total'` to read the hourly totals. In `lighthouse_daily.service_days`, one immutable row per service and UTC day contains `observed`, `affected`, `unknown_outcome`, `complete_hours`, `expected_hours`, `partial`, and `metric_version`. Divide summed affected by summed observed over the same service, metric version, and dates. A zero denominator yields an undefined rate.
 
+The production cursor advances only after reading back a valid daily result
+and checks the last committed day on restart. Even after hourly retention
+expires, a stored day must have valid counts, coverage, date and metric version.
+Restore any missing or damaged committed day from a matching backup. Use the
+monthly archive verifier for a full historical check.
+
 The inclusive acceptance cutoff is six days after the end of the UTC start hour. A retry keeps its first acceptance timestamp. Before finalizing, the worker checks intake's durable timeline outbox through the cutoff and reads Core after that barrier. It holds the hour open for outstanding deliveries. If the seven-day timeline expires, the worker marks the result partial and retains the last provisional counts it can substantiate. A long outage can outlast hourly retention. Such days use surviving final hours and explicitly record missing coverage. Known linked starts and outcomes first received after the deadline are counted in `lighthouse_hourly.late_arrivals` while the recording can still be identified. They leave the finalized counts intact.
 
 An operator can certify an hour in `lighthouse_hourly.coverage_hours` after auditing continuous independent producer and pipeline telemetry and drop counts. Use UTC hour start as `time`, tags `producer`, `environment`, `traffic`, and Boolean fields `producer_continuous`, `pipeline_continuous`, `no_drops`. The worker requires all three and overrides positive attestations when it observes reported drops, export failures or a start without a recording reference. Sparse heartbeat signals and empty hours produce unknown coverage by default. The pilot has no automatic source of positive attestations.

@@ -218,6 +218,20 @@ class Worker:
             inputs.append(actual)
         return inputs
 
+    def read_day(self, day):
+        rows = self.store.read_days(day, day + DAY)
+        if not rows:
+            return None
+        row = rows[0]
+        if (len(rows) != 1 or row.get("producer") != "misty" or row.get("metric_version") != VERSION or
+                not isinstance(row.get("time"), str) or timestamp(row["time"]) != day or
+                any(type(row.get(k)) is not int or row[k] < 0 for k in (*COUNT_KEYS, "complete_hours", "expected_hours")) or
+                row["affected"] + row["unknown_outcome"] > row["observed"] or
+                row["expected_hours"] != 24 or row["complete_hours"] > 24 or
+                row.get("partial") is not (row["complete_hours"] < 24)):
+            raise RuntimeError(f"invalid daily result for {iso(day)}")
+        return row
+
     def tick(self, now, since=None):
         current = now // HOUR * HOUR
         if "first_hour" not in self.checkpoint:
@@ -232,6 +246,10 @@ class Worker:
             raise ValueError("enrollment already exists with a different first hour")
         if current < first:
             raise ValueError("clock precedes enrollment")
+        if self.daily and self.checkpoint["next_day"] > first // DAY * DAY:
+            previous = self.checkpoint["next_day"] - DAY
+            if self.read_day(previous) is None:
+                raise RuntimeError(f"missing committed daily result for {iso(previous)}")
         # Below the 30-day boundary the daily reader records missing hours directly.
         earliest_hour = max(first, ((now - 30 * DAY) // HOUR + 1) * HOUR)
         scan = max(first, (now - TIMELINE) // HOUR * HOUR)
@@ -303,15 +321,16 @@ class Worker:
             day = self.checkpoint["next_day"]
             while day + DAY <= next_hour:
                 summary = summarize(self.daily_inputs(day, earliest_hour, groups))
-                stored = self.store.read_days(day, day + DAY)
+                stored = self.read_day(day)
                 # If an outage outlived hourly retention, the already committed daily row
                 # is the authoritative record. The cursor may have lagged that commit.
                 inputs_retained = max(day, first) >= earliest_hour
-                if stored and (len(stored) != 1 or
-                               inputs_retained and any(stored[0][k] != v for k, v in summary.items())):
-                    raise RuntimeError(f"immutable daily result differs for {iso(day)}")
-                if not stored:
+                if stored is None:
                     self.store.write("daily", [Point("service_days", {"producer": "misty"}, summary, day)])
+                    stored = self.read_day(day)
+                    inputs_retained = True
+                if stored is None or inputs_retained and any(stored[k] != v for k, v in summary.items()):
+                    raise RuntimeError(f"immutable daily result differs for {iso(day)}")
                 day += DAY
                 self.save(next_day=day)
         return {"stream": self.tags, "next_hour": iso(next_hour), "next_day": iso(self.checkpoint["next_day"]),

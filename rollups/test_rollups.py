@@ -602,6 +602,33 @@ class RollupTest(unittest.TestCase):
         self.assertEqual(0, late)
         self.assertEqual(0, cohorts.hour(self.hour + HOUR)[0]["observed"])
 
+    def test_daily_cursor_needs_a_valid_committed_row_even_after_hourly_expiry(self):
+        self.tick(self.deadline)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("UPDATE progress SET ns=? WHERE key='next_day'", (self.day,))
+        self.store.tables.pop("workload_hours")
+        row, = self.store.read_days(self.day, self.day + DAY)
+        original = row.copy()
+        for change in (dict(affected=99), dict(observed=True), dict(unknown_outcome=-1),
+                       dict(complete_hours=25), dict(partial=False), dict(metric_version="other")):
+            row.update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "invalid daily"):
+                self.tick(self.day + 40 * DAY)
+            row.update(original)
+            with state_db(self.temp.name, "production") as db:
+                self.assertEqual(dict(db.execute("SELECT * FROM progress"))["next_day"], self.day)
+
+    def test_missing_daily_commit_cannot_advance_or_silently_skip_a_day(self):
+        write = self.store.write
+        with patch.object(self.store, "write", side_effect=lambda tier, points:
+                          write(tier, points) if tier != "daily" else None), self.assertRaisesRegex(RuntimeError, "daily"):
+            self.tick(self.deadline)
+        self.tick(self.deadline)
+        self.store.tables.pop("service_days")
+        with self.assertRaisesRegex(RuntimeError, "missing committed daily"):
+            self.tick(self.deadline + DAY)
+        self.assertFalse(self.store.read_days(self.day + DAY, self.day + 2 * DAY))
+
     def test_resume_after_daily_commit_and_hourly_expiry(self):
         self.store.events = [event("r", "capture.started", self.hour)]
         self.tick(self.deadline)
