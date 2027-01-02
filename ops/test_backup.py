@@ -326,8 +326,9 @@ class RotationTest(unittest.TestCase):
                 data = bytearray(wal.read_bytes())
             finally:
                 ledger.db.close()
-            # No shared-memory index. SQLite silently reverts to the first
-            # commit if one salt in the second transaction is damaged.
+            # Some SQLite builds keep an index from the empty source fixture.
+            # This snapshot carries only the copied database and its WAL.
+            (src / (LEDGER + "-shm")).unlink(missing_ok=True)
             target = src / (LEDGER + "-wal")
             target.write_bytes(data)
             for day in ("2026-01-01", "2026-01-02"):
