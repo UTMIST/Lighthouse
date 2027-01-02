@@ -14,7 +14,7 @@ from urllib import parse
 
 from delivery import send
 from events import BadInput, MAX_RECORDS, envelope, records, uint
-from ledger import Ledger
+from ledger import Ledger, OutboxCorruption
 
 MAX_BYTES = 512 * 1024
 STATE = Path("/var/lib/lighthouse")
@@ -83,8 +83,14 @@ class Intake:
         with self.export_lock:
             failed = False
             full = False
+            corruption = None
             for tier in ("timeline", "raw"):
-                batch = self.ledger.pending(tier, keys)
+                try:
+                    batch = self.ledger.pending(tier, keys)
+                except OutboxCorruption as exc:
+                    # Keep the damaged batch queued and try the other tier.
+                    corruption = exc
+                    continue
                 if not batch:
                     continue
                 full |= len(batch) == MAX_RECORDS
@@ -97,6 +103,8 @@ class Intake:
                     failed = True
                     continue
                 self.ledger.delivered(tier, [k for k, _, _ in batch])
+            if corruption is not None:
+                raise corruption
             if failed:
                 raise OSError("unconfirmed storage write")
             if keys is not None:

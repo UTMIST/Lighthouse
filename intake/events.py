@@ -1,6 +1,7 @@
 """Lighthouse's bounded OTLP/HTTP JSON log projection."""
 
 import hashlib
+import json
 import re
 
 NS = 1_000_000_000
@@ -89,6 +90,17 @@ def timeline_eligible(fields):
         # receipt can report a gap, including a normally raw-only workflow mark.
         return fields["event_name"] in MISTY_TIMELINE_NAMES or fields.get("dropped_before", 0) > 0
     return fields["event_name"] in TIMELINE_NAMES
+
+
+def observation_identity(fields):
+    key = [fields[k] for k in TAGS]
+    return hashlib.sha256(json.dumps(key).encode()).digest()
+
+
+def observation_digest(stamp, fields):
+    # The original ledger hashes the normalized fields before adding accepted_ns.
+    wire = json.dumps([stamp, fields], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(wire.encode()).digest()
 
 
 def timeline_digest(stamp, payload):

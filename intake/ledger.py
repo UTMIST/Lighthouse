@@ -1,6 +1,5 @@
 """Persist first arrival and a bounded, sanitized outbox in one transaction."""
 
-import hashlib
 import json
 import sqlite3
 import sys
@@ -8,12 +7,32 @@ import threading
 import time
 
 from events import (BadInput, MAX_RECORDS, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_NAMES,
-                    TIMELINE_WINDOW, timeline_digest, timeline_eligible)
+                    TIMELINE_WINDOW, observation_digest, observation_identity, timeline_digest, timeline_eligible)
 
 # Bound writes in each cleanup transaction. Keep enough headroom for the
 # checkpoint and page moves even while admission is paused.
 CLEAN_BATCH = 256
 RECLAIM_PAGES = 256
+
+
+class OutboxCorruption(sqlite3.DatabaseError):
+    """One tier's queued payload no longer matches its reservation."""
+
+
+def verify_pending(tier, key, stamp, payload, accepted, digest):
+    try:
+        fields = json.loads(payload)
+        if (not isinstance(fields, dict) or type(fields.get("accepted_ns")) is not int or
+                type(accepted) is not int or fields.pop("accepted_ns") != accepted or
+                observation_identity(fields) != key):
+            raise ValueError
+        if tier == "raw":
+            if observation_digest(stamp, fields) != digest:
+                raise ValueError
+        elif digest != b"" and digest != timeline_digest(stamp, payload):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise OutboxCorruption(f"{tier} outbox identity, first acceptance or digest mismatch") from None
 
 
 class Ledger:
@@ -62,10 +81,8 @@ class Ledger:
             for stamp, fields in rows:
                 if stamp <= now - TIMELINE_WINDOW or (stamp <= now - RAW_WINDOW and not timeline_eligible(fields)):
                     raise BadInput("source timestamp outside eligible tier", 422)
-                wire = json.dumps([stamp, fields], sort_keys=True, separators=(",", ":"))
-                digest = hashlib.sha256(wire.encode()).digest()
-                identity = [fields[k] for k in ("producer", "environment", "event_id")]
-                key = hashlib.sha256(json.dumps(identity).encode()).digest()
+                digest = observation_digest(stamp, fields)
+                key = observation_identity(fields)
                 prior = self.db.execute("""
                     SELECT digest,timeline_required,timeline IS NOT NULL,accepted_ns
                     FROM observations WHERE identity=?
@@ -101,17 +118,18 @@ class Ledger:
     def pending(self, tier, keys=None):
         assert tier in ("raw", "timeline")
         window = RAW_WINDOW if tier == "raw" else TIMELINE_WINDOW
-        query = f"SELECT identity,source_ns,{tier},timeline_digest FROM observations WHERE {tier} IS NOT NULL AND source_ns>?"
+        checksum = "digest" if tier == "raw" else "timeline_digest"
+        query = (f"SELECT identity,source_ns,{tier},accepted_ns,{checksum} FROM observations "
+                 f"WHERE {tier} IS NOT NULL AND source_ns>?")
         params = [self.clock() - window]
         if keys is not None:
             query += " AND identity IN (" + ",".join("?" for _ in keys) + ")"
             params.extend(keys)
         with self.lock:
             rows = self.db.execute(query + " ORDER BY accepted_ns LIMIT ?", [*params, MAX_RECORDS]).fetchall()
-        for _, stamp, payload, digest in rows:
-            if tier == "timeline" and digest != b"" and digest != timeline_digest(stamp, payload):
-                raise sqlite3.DatabaseError("timeline outbox digest mismatch")
-        return [(key, stamp, payload) for key, stamp, payload, _ in rows]
+        for row in rows:
+            verify_pending(tier, *row)
+        return [row[:3] for row in rows]
 
     def delivered(self, tier, keys):
         assert tier in ("raw", "timeline")

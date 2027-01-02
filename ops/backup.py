@@ -133,8 +133,8 @@ def check_wal(db, path, archive, names):
 def pending_fields(pending, accepted, identity, *, compact):
     # Only the receiver has the full checkout. The cold stream container
     # mounts this script alone and never opens the source ledger.
-    from intake.events import (RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput, scalar,
-                               timeline_eligible, validate_traffic)
+    from intake.events import (RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput,
+                               observation_identity, scalar, timeline_eligible, validate_traffic)
 
     if pending is None:
         return None
@@ -160,14 +160,14 @@ def pending_fields(pending, accepted, identity, *, compact):
         raise ValueError("invalid intake ledger outbox value") from exc
     if compact and not timeline_eligible(fields):
         raise ValueError("ineligible intake ledger outbox timeline record")
-    key = [fields[k] for k in TAGS]
-    if hashlib.sha256(json.dumps(key).encode()).digest() != identity:
+    if observation_identity(fields) != identity:
         raise ValueError("intake ledger outbox identity mismatch")
     return fields
 
 
 def check_observations(db):
-    from intake.events import MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW, timeline_digest
+    from intake.events import (MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW,
+                               observation_digest, timeline_digest)
 
     raw_only = RAW_INTS | RAW_TEXT
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
@@ -203,8 +203,7 @@ def check_observations(db):
         # Both ledger versions hash the original observation before adding
         # accepted_ns. A compact payload alone cannot reproduce that digest.
         if full is not None:
-            wire = json.dumps([stamp, full], sort_keys=True, separators=(",", ":"))
-            if hashlib.sha256(wire.encode()).digest() != digest:
+            if observation_digest(stamp, full) != digest:
                 raise ValueError("intake ledger outbox digest mismatch")
             if compact is not None and compact != {k: v for k, v in full.items() if k not in raw_only}:
                 raise ValueError("intake ledger outbox tiers disagree")

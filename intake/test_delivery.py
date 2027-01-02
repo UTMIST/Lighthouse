@@ -2,7 +2,9 @@
 from email.message import Message
 import hashlib
 from io import BytesIO
+import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -132,6 +134,57 @@ class Delivery(unittest.TestCase):
             export.assert_called_once()
             self.assertEqual(export.call_args.args[0], TIER_URLS["timeline"])
         self.assertEqual(self.app.ledger.drain(self.now)["pending"], 0)
+
+    def test_damaged_raw_retry_never_exports_or_clears_the_outbox(self):
+        keys = self.app.ledger.reserve(self.rows)
+        self.app.ledger.delivered("timeline", keys)
+        self.app.ledger.db.close()
+        self.reopen()
+        db = self.app.ledger.db
+        raw, = db.execute("SELECT raw FROM observations").fetchone()
+        fields = json.loads(raw)
+        # An identical retry must never endorse altered outbox bytes. The
+        # original digest excludes accepted_ns, so check it separately.
+        for bad in ("{", "[]", "{}", json.dumps(dict(fields, event_name="capture.drained")),
+                    json.dumps(dict(fields, accepted_ns=self.now + 1)),
+                    json.dumps(dict(fields, accepted_ns=float(self.now)))):
+            with db:
+                db.execute("UPDATE observations SET raw=?", (bad,))
+            with self.subTest(payload=bad), patch("server.send") as export:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    self.app.deliver(self.rows)
+                export.assert_not_called()
+                self.assertEqual(db.execute("SELECT raw FROM observations").fetchone(), (bad,))
+        # The background retry has no supplied keys to validate the row against.
+        with db:
+            db.execute("UPDATE observations SET raw=?,identity=zeroblob(32)", (raw,))
+        with patch("server.send") as export, self.assertRaises(sqlite3.DatabaseError):
+            self.app.deliver()
+        export.assert_not_called()
+        with db:
+            db.execute("UPDATE observations SET identity=?,raw=?", (keys[0], json.dumps(fields, sort_keys=True)))
+        with patch("server.send") as export:
+            self.app.deliver(self.rows)
+            export.assert_called_once()
+            self.assertEqual(export.call_args.args[0], TIER_URLS["raw"])
+
+    def test_corruption_isolated_to_the_damaged_tier_only(self):
+        for damaged, healthy in (("raw", "timeline"), ("timeline", "raw")):
+            rows = [(self.now, dict(self.rows[0][1], event_id=damaged))]
+            key, = self.app.ledger.reserve(rows)
+            with self.app.ledger.db as db:
+                db.execute(f"UPDATE observations SET {damaged}='{{}}' WHERE identity=?", (key,))
+            with self.subTest(tier=damaged), patch("server.send") as export:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    self.app.deliver(rows)
+                export.assert_called_once()
+                self.assertEqual(export.call_args.args[0], TIER_URLS[healthy])
+                self.assertEqual(db.execute(f"SELECT {damaged},{healthy} FROM observations WHERE identity=?",
+                                            (key,)).fetchone(), ("{}", None))
+        with patch.object(self.app.ledger, "pending", side_effect=sqlite3.OperationalError) as pending, \
+                self.assertRaises(sqlite3.OperationalError):
+            self.app.deliver()
+        pending.assert_called_once()
 
     def test_cutoff_between_reservation_and_write_is_not_a_success(self):
         original = self.app.ledger.reserve
