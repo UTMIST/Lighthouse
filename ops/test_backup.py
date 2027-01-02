@@ -153,6 +153,63 @@ class RotationTest(unittest.TestCase):
                 ledger.db.close()
             self.assertEqual([p.name for p in dest.glob("*.tar")], ["lighthouse-2026-01-01.tar"])
 
+    def test_legacy_compact_gap_and_acceptance_must_survive_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            now = 1_800_000_000 * 10**9
+            ledger = Ledger(src / LEDGER, clock=lambda: now)
+            try:
+                fields = dict(producer="misty", environment="staging", traffic="synthetic",
+                              component="discord-bot", operation="answer", event_id="gap",
+                              event_name="admitted", dropped_before=2, elapsed_ms=4)
+                keys = ledger.reserve([(now, fields)])
+                ledger.delivered("raw", keys)
+                data, = ledger.db.execute("SELECT timeline FROM observations").fetchone()
+                original = json.loads(data)
+                for day in ("2026-01-01", "2026-01-02"):
+                    receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+                retained = {p.name: p.read_bytes() for p in dest.glob("*.tar")}
+                # A valid legacy queue has no independent compact checksum.
+                # Losing the drop report would silently erase the coverage gap.
+                for changes in ({"dropped_before": 0}, {"traffic": "live"},
+                                {"accepted_ns": float(now)}, {"trace_id": "0" * 32}):
+                    with ledger.db:
+                        ledger.db.execute("UPDATE observations SET timeline=?",
+                                          (json.dumps(dict(original, **changes)),))
+                    for day in ("2026-01-02", "2026-01-03", "2026-01-04"):
+                        with self.subTest(changes=changes, day=day), self.assertRaisesRegex(ValueError, "outbox"):
+                            receive(dest, 8 * CHUNK, candidate(src), day, "staging")
+                    self.assertEqual({p.name: p.read_bytes() for p in dest.glob("*.tar")}, retained)
+            finally:
+                ledger.db.close()
+
+    def test_validate_retention_at_acceptance_not_at_backup_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = source(tmp)
+            dest = Path(tmp) / "backup"
+            second = 10**9
+            day = 86400 * second
+            now = 100 * day
+            ledger = Ledger(src / LEDGER, clock=lambda: now)
+            try:
+                fields = dict(producer="misty", environment="production", traffic="live",
+                              component="test", operation="recording", event_id="start", event_name="start")
+                ledger.reserve([(now - 7 * day + 1, fields), (now + 60 * second, dict(fields, event_id="next"))])
+                receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                for stamp in (now - 7 * day, now + 60 * second + 1, -1):
+                    with ledger.db:
+                        ledger.db.execute("UPDATE observations SET source_ns=? WHERE raw IS NULL", (stamp,))
+                    with self.assertRaisesRegex(ValueError, "ledger observation"):
+                        receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+                with ledger.db:
+                    ledger.db.execute("UPDATE observations SET source_ns=? WHERE raw IS NULL", (now - 7 * day + 1,))
+                    ledger.db.execute("UPDATE observations SET source_ns=? WHERE raw IS NOT NULL", (now - 2 * day,))
+                with self.assertRaisesRegex(ValueError, "ledger observation"):
+                    receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
+            finally:
+                ledger.db.close()
+
     def test_checks_committed_wal_state_and_restores_pending_observations(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = source(tmp)

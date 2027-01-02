@@ -6,6 +6,7 @@ NS = 1_000_000_000
 DAY = 86400 * NS
 RAW_WINDOW = 2 * DAY
 TIMELINE_WINDOW = 7 * DAY
+MAX_SOURCE_LEAD = 60 * NS
 MAX_RECORDS = 256
 TAGS = ("producer", "environment", "event_id")
 TEXT = {
@@ -89,11 +90,21 @@ def timeline_eligible(fields):
     return fields["event_name"] in TIMELINE_NAMES
 
 
+def validate_traffic(identity, traffic):
+    if identity["producer"] == "misty":
+        environment = identity["environment"]
+        required = {"staging": "synthetic", "production": "live"}.get(environment)
+        if required and traffic != required:
+            raise BadInput(f"Misty {environment} requires explicit {required} traffic", 422)
+    if traffic not in (None, "live", "synthetic"):
+        raise BadInput("invalid traffic")
+
+
 def project(log, identity, now):
     if not isinstance(log, dict):
         raise BadInput("invalid log record")
     stamp = uint(log.get("timeUnixNano"), "timeUnixNano")
-    if stamp <= now - TIMELINE_WINDOW or stamp > now + 60 * NS:
+    if stamp <= now - TIMELINE_WINDOW or stamp > now + MAX_SOURCE_LEAD:
         raise BadInput("source timestamp outside accepted window", 422)
     fields = {}
     for item in array(log, "attributes"):
@@ -118,13 +129,7 @@ def project(log, identity, now):
             fields[key] = val
     if not {"event_id", "component", "operation", "event_name"} <= fields.keys():
         raise BadInput("missing event_id, component, operation, or event_name")
-    if identity["producer"] == "misty":
-        environment = identity["environment"]
-        required = {"staging": "synthetic", "production": "live"}.get(environment)
-        if required and fields.get("traffic") != required:
-            raise BadInput(f"Misty {environment} requires explicit {required} traffic", 422)
-    if fields.get("traffic", "live") not in {"live", "synthetic"}:
-        raise BadInput("invalid traffic")
+    validate_traffic(identity, fields.get("traffic"))
     fields.setdefault("traffic", "live")
     fields.update(identity)
     if stamp <= now - RAW_WINDOW and not timeline_eligible(fields):

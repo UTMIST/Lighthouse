@@ -125,31 +125,46 @@ def check_wal(db, path, archive, names):
                         raise ValueError("incomplete intake ledger WAL tail")
 
 
-def pending_fields(pending, accepted, identity):
+def pending_fields(pending, accepted, identity, *, compact):
+    # Only the receiver has the full checkout. The cold stream container
+    # mounts this script alone and never opens the source ledger.
+    from intake.events import (RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput, scalar,
+                               timeline_eligible, validate_traffic)
+
     if pending is None:
         return None
     try:
         fields = json.loads(pending)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("invalid intake ledger outbox JSON") from exc
-    required = ("producer", "environment", "event_id", "component", "operation", "event_name")
-    if (not isinstance(fields, dict) or fields.pop("accepted_ns", None) != accepted or
-            fields.get("traffic") not in ("live", "synthetic") or
-            any(not isinstance(fields.get(key), str) or not fields[key] for key in required)):
+    required = set(TAGS) | {"component", "operation", "event_name", "traffic"}
+    if (not isinstance(fields, dict) or type(fields.get("accepted_ns")) is not int or
+            fields.pop("accepted_ns") != accepted or not required <= fields.keys()):
         raise ValueError("invalid intake ledger outbox record")
-    key = [fields[k] for k in ("producer", "environment", "event_id")]
+    allowed = set(TAGS) | TEXT | TIMELINE_INTS
+    if not compact:
+        allowed |= RAW_INTS | RAW_TEXT
+    if fields.keys() - allowed:
+        raise ValueError("invalid intake ledger outbox fields")
+    try:
+        for key, value in fields.items():
+            field = "intValue" if type(value) is int else "stringValue"
+            scalar(key, {field: value})
+        validate_traffic(fields, fields["traffic"])
+    except BadInput as exc:
+        raise ValueError("invalid intake ledger outbox value") from exc
+    if compact and not timeline_eligible(fields):
+        raise ValueError("ineligible intake ledger outbox timeline record")
+    key = [fields[k] for k in TAGS]
     if hashlib.sha256(json.dumps(key).encode()).digest() != identity:
         raise ValueError("intake ledger outbox identity mismatch")
     return fields
 
 
 def check_observations(db):
-    # Only the receiver has the full checkout. The cold stream container
-    # mounts this script alone and never opens the source ledger.
-    from intake.events import RAW_INTS, RAW_TEXT, TAGS, TEXT, TIMELINE_INTS, BadInput, scalar
+    from intake.events import MAX_SOURCE_LEAD, RAW_INTS, RAW_TEXT, RAW_WINDOW, TIMELINE_WINDOW
 
     raw_only = RAW_INTS | RAW_TEXT
-    allowed = set(TAGS) | TEXT | TIMELINE_INTS
     columns = {r[1]: r[5] for r in db.execute("PRAGMA table_info(observations)")}
     paused = db.execute("SELECT paused FROM pressure LIMIT 2").fetchall()
     if columns.get("identity") != 1 or paused not in ([(0,)], [(1,)]):
@@ -158,30 +173,23 @@ def check_observations(db):
     invalid = """typeof(identity)!='blob' OR length(identity)!=32
         OR typeof(digest)!='blob' OR length(digest)!=32
         OR typeof(source_ns)!='integer' OR typeof(accepted_ns)!='integer'
+        OR source_ns<0 OR accepted_ns<0 OR source_ns-accepted_ns>?
+        OR source_ns<=accepted_ns-? OR (raw IS NOT NULL AND source_ns<=accepted_ns-?)
         OR missed NOT IN (0,1) OR missed IS NULL OR (missed=1 AND timeline IS NOT NULL)
         OR (raw IS NOT NULL AND typeof(raw)!='text')
         OR (timeline IS NOT NULL AND typeof(timeline)!='text')"""
     if "timeline_required" in columns:
         invalid += " OR timeline_required NOT IN (0,1) OR (timeline_required=0 AND timeline IS NOT NULL)"
-    if db.execute(f"SELECT 1 FROM observations WHERE {invalid} LIMIT 1").fetchone():
+    # Pending deliveries can expire between reservation and the cold backup.
+    if db.execute(f"SELECT 1 FROM observations WHERE {invalid} LIMIT 1",
+                  (MAX_SOURCE_LEAD, TIMELINE_WINDOW, RAW_WINDOW)).fetchone():
         raise ValueError("invalid intake ledger observation")
     # SQLite integrity_check cannot detect an unreadable pending delivery.
     for identity, digest, stamp, accepted, raw, timeline in db.execute("""
             SELECT identity,digest,source_ns,accepted_ns,raw,timeline FROM observations
             WHERE raw IS NOT NULL OR timeline IS NOT NULL"""):
-        full = pending_fields(raw, accepted, identity)
-        compact = pending_fields(timeline, accepted, identity)
-        if compact is not None:
-            # A timeline-only payload must still be writable when its raw
-            # sibling has already been acknowledged or expired.
-            if compact.keys() - allowed:
-                raise ValueError("invalid intake ledger outbox timeline fields")
-            for key, value in compact.items():
-                field = "intValue" if type(value) is int else "stringValue"
-                try:
-                    scalar(key, {field: value})
-                except BadInput as exc:
-                    raise ValueError("invalid intake ledger outbox timeline value") from exc
+        full = pending_fields(raw, accepted, identity, compact=False)
+        compact = pending_fields(timeline, accepted, identity, compact=True)
         # Both ledger versions hash the original observation before adding
         # accepted_ns. A compact payload alone cannot reproduce that digest.
         if full is not None:
