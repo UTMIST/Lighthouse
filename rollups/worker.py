@@ -113,10 +113,61 @@ class Worker:
         for name, value in kwargs.items():
             self.state.execute("INSERT INTO progress VALUES(?,?) ON CONFLICT(key) DO UPDATE SET ns=excluded.ns",
                                (name, value))
-        self.checkpoint.update(kwargs)
         self.state.commit()
+        self.checkpoint.update(kwargs)
 
-    def check_evidence(self, records, cutoff, frozen):
+    def remember_heads(self, rows):
+        self.state.executemany("""
+            INSERT INTO hourly_heads VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET
+            revision=excluded.revision,digest=excluded.digest WHERE revision!=excluded.revision""",
+            ((hour, int(revision), bytes.fromhex(digest)) for hour, revision, digest in rows))
+
+    def check_history(self, groups, read_start, cohorts, cutoff):
+        # A progress-only or evidence-only cursor acquires both tables on the
+        # first scan. Never silently rebuild a missing checkpoint thereafter.
+        if (("head_count" in self.checkpoint) != ("trace_count" in self.checkpoint) or
+                "head_count" in self.checkpoint and "evidence_count" not in self.checkpoint):
+            raise RuntimeError("incomplete rollup history checkpoint")
+        if "head_count" not in self.checkpoint:
+            self.state.execute("""CREATE TABLE IF NOT EXISTS hourly_heads(
+                hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL, digest BLOB NOT NULL)""")
+            self.state.execute("""CREATE TABLE IF NOT EXISTS trace_refs(
+                trace BLOB NOT NULL, ref BLOB NOT NULL, accepted_ns INTEGER NOT NULL,
+                hour INTEGER NOT NULL, PRIMARY KEY(trace,ref)) WITHOUT ROWID""")
+        head_count, = self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()
+        trace_count, = self.state.execute("SELECT count(*) FROM trace_refs").fetchone()
+        if head_count != self.checkpoint.get("head_count", 0) or trace_count != self.checkpoint.get("trace_count", 0):
+            raise RuntimeError("rollup history differs from its checkpoint")
+        # A higher complete revision can be the result of a lost write
+        # acknowledgement. An older or changed one cannot prove prior counts.
+        heads = {hour: total_row(group) for hour, group in groups.items()}
+        for hour, revision, digest in self.state.execute("SELECT * FROM hourly_heads WHERE hour>=?", (read_start,)):
+            row = heads.get(hour)
+            if (row is None or int(row["revision"]) < revision or
+                    int(row["revision"]) == revision and row["digest"] != digest.hex()):
+                raise RuntimeError(f"missing or changed hourly revision for {iso(hour)}")
+        self.state.execute("DELETE FROM hourly_heads WHERE hour<?", (read_start,))
+        self.remember_heads((h, row["revision"], row["digest"]) for h, row in heads.items())
+
+        # Preserve prior trace conflicts even if an earlier association ages
+        # out before a later cohort closes. Never retain more than two links.
+        self.state.execute("DELETE FROM trace_refs WHERE hour<=?", (cutoff - TIMELINE,))
+        prior = {}
+        for trace, ref, accepted, hour in self.state.execute("SELECT * FROM trace_refs"):
+            if trace in cohorts.trace_refs:
+                prior[trace, ref] = (accepted, hour)
+                cohorts.associate(trace, ref, accepted, hour)
+
+        def additions():
+            for trace, refs in cohorts.trace_refs.items():
+                for ref, link in refs.items():
+                    if prior.pop((trace, ref), None) != link:
+                        yield trace, ref, *link
+
+        self.state.executemany("INSERT OR REPLACE INTO trace_refs VALUES(?,?,?,?)", additions())
+        self.state.executemany("DELETE FROM trace_refs WHERE trace=? AND ref=?", prior)
+
+    def check_evidence(self, records, cutoff, frozen, pending_cutoff):
         # A legacy cursor contains progress only. Once enrolled, never replace
         # a missing or truncated evidence table with an empty baseline.
         legacy = "evidence_count" not in self.checkpoint
@@ -130,20 +181,24 @@ class Worker:
         # First acceptance is immutable, but delivery can occur in any order.
         # Set inclusion allows delayed or corrective rows without allowing one
         # lost receipt to be replaced by another with the same aggregate count.
+        active = {owner for _, owner in records.values() if owner is not None}
         retained = self.state.execute("SELECT fingerprint,hour,owner FROM evidence WHERE hour>?", (cutoff,))
         for fingerprint, hour, owner in retained:
             if records.pop(fingerprint, None) != (hour, owner):
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
         # Only an existing aggregate can own an expired reference. The
         # previous tick may have saved its evidence but failed to publish.
-        day = cutoff // DAY * DAY
+        # A retry may already be reserved but not yet visible. Retire
+        # owners only through the day reached by the pre-scan drain barrier,
+        # with two timeline windows as a hard limit during prolonged outages.
+        day = (pending_cutoff - TIMELINE) // DAY * DAY
         owners = {}
         expired = self.state.execute("""
-            SELECT fingerprint,hour,owner FROM evidence WHERE hour<=? AND hour>=? AND owner IS NOT NULL
-        """, (cutoff, day))
+            SELECT fingerprint,hour,owner FROM evidence WHERE hour<=? AND hour>? AND owner IS NOT NULL
+        """, (cutoff, cutoff - TIMELINE))
         orphaned = []
         for key, hour, owner in expired:
-            if frozen.get(hour):
+            if frozen.get(hour) and (hour >= day or owner in active):
                 owners[owner] = min(owners.get(owner, hour), hour)
             else:
                 orphaned.append((key,))
@@ -160,7 +215,8 @@ class Worker:
             if claimed > frozen[hour]:
                 raise RuntimeError(f"ambiguous recording ownership for {iso(hour)}")
         self.state.executemany("DELETE FROM evidence WHERE fingerprint=?", orphaned)
-        self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<?)", (cutoff, day))
+        self.state.execute("DELETE FROM evidence WHERE hour<=? AND (owner IS NULL OR hour<=?)",
+                           (cutoff, cutoff - TIMELINE))
         # A frozen revision cannot acquire a newly delivered start.
         self.state.executemany("INSERT INTO evidence VALUES(?,?,?)",
                                ((key, hour, owner) for key, (hour, owner) in records.items()
@@ -168,7 +224,9 @@ class Worker:
                                                      (hour not in frozen or legacy and frozen[hour]))))
         # Commit before publishing. A lost Core acknowledgement must still
         # leave the inputs of an ambiguously committed revision protected.
-        self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0])
+        self.save(evidence_count=self.state.execute("SELECT count(*) FROM evidence").fetchone()[0],
+                  trace_count=self.state.execute("SELECT count(*) FROM trace_refs").fetchone()[0],
+                  head_count=self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()[0])
         return owners
 
     def publish(self, hour, group, total, deployments, coverage, reason, final):
@@ -194,8 +252,11 @@ class Worker:
 
     def flush(self):
         if self.publications:
-            self.store.write("hourly", self.publications)
-            self.publications.clear()
+            points, self.publications = self.publications, []
+            self.store.write("hourly", points)
+            self.remember_heads((p.ns, p.tags["revision"], p.fields["digest"])
+                                for p in points if p.tags["kind"] == "total")
+            self.save(head_count=self.state.execute("SELECT count(*) FROM hourly_heads").fetchone()[0])
 
     def read_revisions(self, start, end):
         scope = self.scope + " AND metric=" + string(VERSION)
@@ -264,8 +325,8 @@ class Worker:
         scanned_at = now + (time.monotonic_ns() - started)
         # A delayed job can resume across Core's query file limit using short disjoint ranges.
         groups = {}
-        # Include earlier frozen owners from the same UTC day in every stream.
-        read_start = max(earliest_hour, min(next_hour, scan // DAY * DAY,
+        # Include frozen owners still needed by a retry across UTC midnight.
+        read_start = max(earliest_hour, min(next_hour, scan - TIMELINE,
                                             self.checkpoint["next_day"] if self.daily else scan))
         for start in range(read_start, current, DAY):
             groups.update(self.read_revisions(start, min(start + DAY, current)))
@@ -283,7 +344,9 @@ class Worker:
                 raise RuntimeError(f"missing retained timeline evidence for {iso(hour)}")
         cutoff = scanned_at - TIMELINE
         frozen = {h: total_row(group)["observed"] for h, group in groups.items() if h <= cutoff}
-        owners = self.check_evidence(cohorts.evidence, cutoff, frozen)
+        with self.state:
+            self.check_history(groups, read_start, cohorts, cutoff)
+            owners = self.check_evidence(cohorts.evidence, cutoff, frozen, pending_cutoff)
         cohorts.resolve(owners, frozen)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
         lates = {timestamp(r["time"]): r["late_count"] for r in self.store.read_hours(scan, current, self.scope, "late_arrivals")}
@@ -334,4 +397,5 @@ class Worker:
                 day += DAY
                 self.save(next_day=day)
         return {"stream": self.tags, "next_hour": iso(next_hour), "next_day": iso(self.checkpoint["next_day"]),
-                "enrolled": iso(first), "evidence_count": self.checkpoint["evidence_count"]}
+                "enrolled": iso(first), "evidence_count": self.checkpoint["evidence_count"],
+                "trace_count": self.checkpoint["trace_count"], "head_count": self.checkpoint["head_count"]}

@@ -77,21 +77,17 @@ class Cohorts:
                 self.gaps.add(hour)
             if not recording and not (timely and gap):
                 continue
-            owner = hashlib.sha256(ref.encode()).digest() if start and ref and timely else None
+            ref_hash = hashlib.sha256(ref.encode()).digest() if ref else None
+            owner = ref_hash if start and timely else None
             identity = [source, accepted, row["event_id"], row["operation"], event, ref, trace,
                         row.get("deployment"), row.get("dropped_before")]
             fingerprint = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).digest()
             self.evidence[fingerprint] = (hour, owner)
             if not recording:
                 continue
+            trace_hash = hashlib.sha256(trace.encode()).digest() if trace else None
             if ref and trace:
-                # After two distinct references have arrived, this trace is
-                # ambiguous at every later cutoff. Keep the earliest two even
-                # when Core returns events out of acceptance order.
-                refs = self.trace_refs[trace]
-                refs[ref] = min(accepted, refs.get(ref, accepted))
-                if len(refs) > 2:
-                    del refs[max(refs, key=refs.get)]
+                self.associate(trace_hash, ref_hash, accepted, hour)
             if event == START:
                 if not ref:
                     continue
@@ -109,7 +105,16 @@ class Cohorts:
                 if ref:
                     self.outcomes[ref].append(outcome)
                 elif trace:
-                    self.trace_only.append((trace, outcome))
+                    self.trace_refs.setdefault(trace_hash, {})
+                    self.trace_only.append((trace_hash, outcome))
+
+    def associate(self, trace, ref, accepted, hour):
+        # Two distinct associations establish ambiguity for every later
+        # deadline. Merge the current scan and the cursor in acceptance order.
+        refs = self.trace_refs[trace]
+        refs[ref] = min((accepted, hour), refs.get(ref, (accepted, hour)))
+        if len(refs) > 2:
+            del refs[max(refs, key=refs.get)]
 
     def resolve(self, owners, frozen):
         # Resolve starts only after the query ends. An hour can begin to
@@ -117,23 +122,24 @@ class Cohorts:
         starts = {}
         for hour, candidates in self.start_evidence.items():
             for ref, key in candidates.items():
-                owner = owners.get(key[3])
+                ref_hash = key[3]
+                owner = owners.get(ref_hash)
                 if (owner is not None and owner < hour) or (hour in frozen and owner != hour):
                     continue
-                if ref not in starts or key < starts[ref]:
-                    starts[ref] = key
+                if ref_hash not in starts or key < starts[ref_hash][1]:
+                    starts[ref_hash] = (ref, key)
         for trace, outcome in self.trace_only:
             refs = self.trace_refs[trace]
-            for ref in refs:
-                if ref not in starts:
+            for ref_hash in refs:
+                if ref_hash not in starts:
                     continue
-                start = starts[ref][0]
-                deadline = start // HOUR * HOUR + HOUR + CORRECTION
-                visible = [key for key, arrival in refs.items() if arrival <= deadline]
-                if visible == [ref]:
+                ref, key = starts[ref_hash]
+                deadline = key[0] // HOUR * HOUR + HOUR + CORRECTION
+                visible = [k for k, (arrival, _) in refs.items() if arrival <= deadline]
+                if visible == [ref_hash]:
                     self.outcomes[ref].append(outcome)
         self.hours = defaultdict(list)
-        for ref, (start, _, deployment, _) in starts.items():
+        for ref, (start, _, deployment, _) in starts.values():
             hour = start // HOUR * HOUR
             self.hours[hour].append((ref, start, deployment))
 

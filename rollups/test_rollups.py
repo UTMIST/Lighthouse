@@ -187,6 +187,44 @@ class RollupTest(unittest.TestCase):
         result = self.tick(self.day + TIMELINE + DAY)
         self.assertEqual(result["evidence_count"], 0)
 
+    def test_cross_midnight_retry_keeps_earliest_owner_even_when_delivery_is_pending(self):
+        for stream, traffic in (("production", "live"), ("staging", "synthetic")):
+            tags = dict(environment=stream, traffic=traffic)
+            first, second = self.day + DAY - 1, self.hour + DAY
+            ref = "2026-02-28-" + "a" * 16
+            retry = event(ref, "capture.started", second, self.deadline + 1, **tags)
+            self.store.events = [event(ref, "capture.started", first, **tags)]
+            self.tick(self.deadline, stream)
+            # Exercise both a visible retry and a reservation held past the
+            # end of the first start's source day.
+            if stream == "staging":
+                self.store.events.append(retry)
+            else:
+                self.store.pending = retry["accepted_ns"]
+            self.tick(self.deadline + DAY + 1, stream)
+            if self.store.pending:
+                self.assertFalse(self.latest(second, stream)["final"])
+                self.store.pending = None
+                self.store.events.append(retry)
+            self.tick(self.deadline + DAY + 2, stream)
+            self.assertEqual(self.latest(self.hour, stream)["observed"], 1)
+            self.assertEqual(self.latest(second, stream)["observed"], 0)
+        self.assertEqual([r["observed"] for r in self.store.read_days(self.day, self.day + 2 * DAY)], [1, 0])
+
+    def test_expiry_cannot_turn_an_ambiguous_trace_into_a_voice_loss(self):
+        later = self.day + DAY
+        for stream, traffic in (("staging", "synthetic"), ("production", "live")):
+            tags = dict(environment=stream, traffic=traffic, trace="a" * 32)
+            self.store.events = [event("old", "capture.started", self.day + 1, **tags),
+                                 event("new", "capture.started", later + 1, **tags),
+                                 event(None, "capture.voice_lost", later + 2, **tags)]
+            self.tick(self.deadline - HOUR // 4, stream)
+            self.assertEqual(self.latest(later, stream)["unknown_outcome"], 1)
+            self.tick(self.deadline + HOUR, stream)
+            final = self.latest(later, stream)
+            self.assertEqual((final["affected"], final["unknown_outcome"], final["final"]), (0, 1, True))
+            self.assertEqual(self.tick(later + 2 * TIMELINE + HOUR, stream)["trace_count"], 0)
+
     def test_first_scan_during_partial_expiry_keeps_the_visible_start_owner(self):
         ref = "2026-02-28-" + "3" * 16
         self.store.events = [event(ref, "capture.started", self.day + HOUR // 2),
@@ -279,7 +317,9 @@ class RollupTest(unittest.TestCase):
         self.tick(self.deadline - HOUR // 4)
         with state_db(self.temp.name, "production") as db:
             db.execute("DROP TABLE evidence")
-            db.execute("DELETE FROM progress WHERE key='evidence_count'")
+            db.execute("DROP TABLE trace_refs")
+            db.execute("DROP TABLE hourly_heads")
+            db.execute("DELETE FROM progress WHERE key IN ('evidence_count','head_count','trace_count')")
         self.store.pending = self.deadline
         self.tick(self.deadline + HOUR // 4)
         self.store.pending = None
@@ -347,6 +387,55 @@ class RollupTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing finalized hour"):
             self.tick(self.deadline)
         self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+
+    def test_complete_provisional_rollback_cannot_erase_a_loss_after_expiry(self):
+        self.store.events = [event("r", "capture.started", self.hour),
+                             event("r", "capture.drained", self.hour + 1),
+                             event("r", "capture.voice_lost", self.hour + 2, self.deadline - 1)]
+        self.tick(self.deadline - 2)
+        self.tick(self.deadline - 1)
+        revision = self.latest(self.hour)["revision"]
+        table = self.store.tables["workload_hours"]
+        removed = {k: v for k, v in table.items() if k[0] == self.hour and v["revision"] == revision}
+        for key in removed:
+            del table[key]
+        self.assertEqual(self.latest(self.hour)["affected"], 0)
+        with self.assertRaisesRegex(RuntimeError, "changed hourly revision"):
+            self.tick(self.hour + TIMELINE + HOUR)
+        self.assertFalse(self.store.read_days(self.day, self.day + DAY))
+        table.update(removed)
+        self.tick(self.hour + TIMELINE + HOUR)
+        self.assertEqual(self.store.read_days(self.day, self.day + DAY)[0]["affected"], 1)
+
+    def test_newer_revision_after_an_interrupted_acknowledgement_is_recoverable(self):
+        self.store.events = [event("r", "capture.started", self.hour)]
+        self.tick(self.deadline - 2)
+        self.store.events.append(event("r", "capture.voice_lost", self.hour + 1))
+        write = self.store.write
+
+        def lost_ack(tier, points):
+            write(tier, points)
+            raise OSError("disconnected after commit")
+
+        with patch.object(self.store, "write", side_effect=lost_ack), self.assertRaises(OSError):
+            self.tick(self.deadline - 1)
+        self.tick(self.hour + TIMELINE + HOUR)
+        self.assertEqual(self.store.read_days(self.day, self.day + DAY)[0]["affected"], 1)
+
+    def test_existing_evidence_cursor_gains_bounded_history_and_detects_loss(self):
+        self.store.events = [event(str(i), "capture.started", self.hour + i, trace="shared") for i in range(10)]
+        self.tick(self.deadline - 2)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DROP TABLE trace_refs")
+            db.execute("DROP TABLE hourly_heads")
+            db.execute("DELETE FROM progress WHERE key IN ('head_count','trace_count')")
+        info = self.tick(self.deadline - 1)
+        self.assertEqual(info["trace_count"], 2)
+        self.assertGreater(info["head_count"], 0)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("DELETE FROM trace_refs")
+        with self.assertRaisesRegex(RuntimeError, "history differs"):
+            self.tick(self.deadline)
 
     def test_damaged_final_cannot_contribute_to_a_permanent_day(self):
         hour = self.day

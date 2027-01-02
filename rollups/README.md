@@ -50,21 +50,27 @@ cohorts while preserving the original evidence. Only `operation=recording`
 can establish a recording or its outcome. All Misty operations can report a gap
 through the inclusive deadline for the gap's source hour.
 
-The cursor keeps hashes, source hours and a count, with no plaintext recording
-or trace IDs. Each tick retires fingerprints as their source hours begin to
-expire. Start fingerprints include a hashed reference and stay until the entire
-UTC start day has aged out of the seven-day timeline. This prevents a later
-start for the same reference from counting again after the first expires.
+The cursor stores hashes instead of plaintext recording and trace IDs. Each
+tick retires ordinary receipt fingerprints as their source hours begin to expire.
+Start fingerprints remain through expiry of their UTC day. A visible retry
+or an outstanding intake reservation can keep ownership across midnight.
+Owners and trace links expire no later than 14 days after the source hour.
+Trace links preserve the first two distinct reference hashes per trace, their
+source hours and first acceptance times. An earlier conflict still prevents a
+trace-only join when its receipt ages out before a later recording closes.
+
 The worker checks ownership at the end of the scan. A frozen hour retains its
 previous counts. A start delivered after that freeze cannot move work out of
 another hour into the frozen result. When a write fails, only an hourly result
 that reached Core can claim an expired reference. If more distinct references
 claim an expired hour than its stored total supports, publication stops with
 `ambiguous recording ownership`. Restore the matching cursor and hourly data.
-Budget cursor and backup space for the busiest week plus one day of starts.
-SQLite reuses free pages and may retain its peak file size.
+Budget cursor and backup space for the busiest week of receipt fingerprints,
+up to two weeks of starts and trace associations, and one revision per hourly
+result in the recovery scan. The scan normally spans two weeks. Catch-up is
+bounded by the 30-day hourly retention. SQLite can retain peak file size.
 
-Existing cursors gain fingerprints on their first successful scan. During
+Existing cursors gain any missing history tables on their first successful scan. During
 upgrade the worker can check prior start counts, reported gaps and finalized
 hours, but it cannot prove individual receipts already lost before that scan.
 Upgrade with a known-good timeline and back up the cursor with Core. Run the
@@ -72,8 +78,9 @@ first upgraded tick before the earliest start in any still-open UTC day
 expires. A legacy cursor lacks the identities needed to deduplicate later
 starts against already missing references. If that window has passed, check
 the affected day against an intact recovery point before resuming. The tick
-reports `evidence_count`. Investigate a failed tick, stale checkpoint or
-unexpected drop in that count. A missing cursor cannot enroll over retained
+reports `evidence_count`, `trace_count` and `head_count` for receipt fingerprints,
+trace links and hourly checkpoints. Investigate a failed tick, stale checkpoint
+or unexpected drop in these counts. A missing cursor cannot enroll over retained
 hourly or production daily results. Restore the matching checkpoint instead.
 Restore the schema **and its data** before resuming. Recreating an empty table after data
 loss cannot establish coverage. A successful query on an initialized, quiet stream can
@@ -91,8 +98,12 @@ serializes retries. Writes disable partial acceptance. The worker validates the
 latest revision's metadata, unique deployments and summed counts, and recomputes
 the digest from all rows before reusing it. It reads back the retained final
 hours from Core before publishing a permanent day. A missing or inconsistent
-revision stops publication. Restore the full revision from a matching recovery
-point before retrying. The digest detects inconsistent data and cannot
+revision stops publication. The cursor records revision numbers and digests
+after an acknowledged write or a validated read. A complete newer revision
+can survive a lost acknowledgment. A missing, older or altered checkpointed
+revision stops the tick even if the surviving rows are internally consistent.
+Restore the full revision and cursor from a matching recovery point before
+retrying. The digest detects inconsistent data and cannot
 authenticate a replacement written with a new digest.
 
 A changed deployment can disappear from a later revision. Select the latest
