@@ -110,11 +110,10 @@ class Cohorts:
                     self.trace_only[trace_hash].append(outcome)
 
     def associate(self, trace, ref, accepted, hour):
-        # First acceptance determines eligibility. A later receipt can keep
-        # that same association in scope for another recording's deadline.
-        refs = self.trace_refs[trace]
-        first, latest = refs.get(ref, (accepted, hour))
-        refs[ref] = (min(accepted, first), max(hour, latest))
+        # Both time bounds must be satisfied by the same receipt. A later
+        # link cannot borrow the acceptance time of an expired association.
+        hours = self.trace_refs[trace].setdefault(ref, {})
+        hours[hour] = min(accepted, hours.get(hour, accepted))
 
     def resolve(self, owners, frozen):
         # Resolve starts only after the query ends. An hour can begin to
@@ -139,8 +138,9 @@ class Cohorts:
             # Count up to two matches per start hour. An older reference
             # without a retained start can still make this join ambiguous.
             for deadline, targets in candidates.items():
-                visible = (k for k, (arrival, hour) in refs.items()
-                           if arrival <= deadline and hour >= deadline - TRACE_WINDOW)
+                visible = (ref for ref, hours in refs.items()
+                           if any(arrival <= deadline and hour >= deadline - TRACE_WINDOW
+                                  for hour, arrival in hours.items()))
                 first = next(visible, None)
                 if first in targets and next(visible, None) is None:
                     self.outcomes[targets[first]].extend(outcomes)

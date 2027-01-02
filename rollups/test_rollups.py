@@ -265,7 +265,24 @@ class RollupTest(unittest.TestCase):
         daily, = self.store.read_days(later // DAY * DAY, later + HOUR)
         self.assertEqual((daily["affected"], daily["unknown_outcome"]), (0, 1))
 
-    def test_trace_retry_retains_first_acceptance_and_latest_source_hour(self):
+    def test_late_trace_link_cannot_extend_an_expired_conflict(self):
+        later = self.day + 8 * DAY
+        deadline = later + HOUR + CORRECTION
+        for stream, traffic in (("production", "live"), ("staging", "synthetic")):
+            tags = dict(environment=stream, traffic=traffic, trace="shared")
+            self.store.events = [event("old", "capture.started", self.day + SECOND, **tags),
+                                 event("new", "capture.started", later + SECOND, **tags),
+                                 event(None, "capture.voice_lost", later + 2 * SECOND, **tags),
+                                 event("old", "capture.drained", later + 3 * SECOND, deadline + SECOND, **tags)]
+            for now in (self.day + HOUR, self.day + TIMELINE - HOUR, deadline - HOUR):
+                self.tick(now, stream)
+            if stream == "production":
+                self.tick(deadline, stream)
+            self.tick(deadline + 2 * SECOND, stream)
+            final = self.latest(later, stream)
+            self.assertEqual((final["affected"], final["unknown_outcome"], final["final"]), (1, 0, True))
+
+    def test_trace_retry_retains_first_acceptance_per_source_hour(self):
         later = self.day + TIMELINE + DAY
         for trace in ("retry", "control"):
             self.store.events.extend([
@@ -278,13 +295,28 @@ class RollupTest(unittest.TestCase):
         self.tick(self.day + DAY)
         with state_db(self.temp.name, "production") as db:
             rows = db.execute("SELECT accepted_ns,hour FROM trace_refs ORDER BY hour").fetchall()
-        self.assertEqual(rows, [(self.day + 1, self.day), (self.day + 1, self.hour)])
+        self.assertEqual(rows, [(self.day + 1, self.day)] * 2 + [(self.hour + 1, self.hour)])
         # The control falls outside the newer start's deadline window by one hour.
         # Only the repeated association should still prevent the join.
         self.tick(later + HOUR + CORRECTION)
         rows = self.store.bounded("workload_hours", later, later + HOUR)
         self.assertEqual({r["deployment"]: r["affected"] for r in rows if r["kind"] == "deployment"},
                          {"retry": 0, "control": 1})
+
+    def test_pair_cursor_upgrade_rebuilds_retained_links_and_preserves_expired_ones(self):
+        later = self.day + TIMELINE
+        self.store.events = [event("old", "capture.started", self.day, trace="shared"),
+                             event("new", "capture.started", later, trace="shared"),
+                             event("new", "capture.drained", later + HOUR, trace="shared")]
+        self.tick(self.day + HOUR)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("ALTER TABLE trace_refs RENAME TO sample")
+            db.execute("""CREATE TABLE trace_refs(trace BLOB, ref BLOB, accepted_ns INTEGER,
+                          hour INTEGER, PRIMARY KEY(trace,ref)) WITHOUT ROWID""")
+            db.execute("INSERT INTO trace_refs SELECT * FROM sample")
+            db.execute("DROP TABLE sample")
+        self.assertEqual(self.tick(later + 2 * HOUR)["trace_count"], 3)
+        self.assertEqual(self.tick(later + 3 * HOUR)["trace_count"], 3)
 
     def test_third_trace_reference_still_conflicts_after_earlier_links_expire(self):
         later = self.day + 9 * DAY

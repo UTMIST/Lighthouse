@@ -15,6 +15,9 @@ from .store import Point, string
 COUNT_KEYS = ("observed", "affected", "unknown_outcome")
 REVISION_FIELDS = COUNT_KEYS + ("coverage_complete", "coverage_reason", "final", "metric_version")
 STREAM_TRAFFIC = {"pilot": "synthetic", "staging": "synthetic", "production": "live"}
+TRACE_TABLE = """CREATE TABLE IF NOT EXISTS trace_refs(
+    trace BLOB NOT NULL, ref BLOB NOT NULL, accepted_ns INTEGER NOT NULL,
+    hour INTEGER NOT NULL, PRIMARY KEY(trace,ref,hour)) WITHOUT ROWID"""
 
 
 def enrollment(state):
@@ -147,9 +150,7 @@ class Worker:
         if "head_count" not in self.checkpoint:
             self.state.execute("""CREATE TABLE IF NOT EXISTS hourly_heads(
                 hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL, digest BLOB NOT NULL)""")
-            self.state.execute("""CREATE TABLE IF NOT EXISTS trace_refs(
-                trace BLOB NOT NULL, ref BLOB NOT NULL, accepted_ns INTEGER NOT NULL,
-                hour INTEGER NOT NULL, PRIMARY KEY(trace,ref)) WITHOUT ROWID""")
+            self.state.execute(TRACE_TABLE)
         if "late_count" not in self.checkpoint:
             self.state.execute("""CREATE TABLE IF NOT EXISTS late_ids(
                 hour INTEGER NOT NULL, event BLOB NOT NULL, PRIMARY KEY(hour,event)) WITHOUT ROWID""")
@@ -175,17 +176,29 @@ class Worker:
         # Keep all links the oldest observable cohort could still use.
         oldest_deadline = scan + HOUR + CORRECTION
         self.state.execute("DELETE FROM trace_refs WHERE hour<?", (oldest_deadline - TRACE_WINDOW,))
+        # Older draft cursors combined different source hours for a pair.
+        # Rebuild fully visible hours from the checked timeline. Preserve
+        # older associations conservatively where the originals can expire.
+        key = [r[1] for r in self.state.execute("PRAGMA table_info(trace_refs)") if r[5]]
+        if key == ["trace", "ref"]:
+            self.state.execute("ALTER TABLE trace_refs RENAME TO old_trace_refs")
+            self.state.execute(TRACE_TABLE)
+            self.state.execute("INSERT INTO trace_refs SELECT * FROM old_trace_refs WHERE hour<=?", (scan,))
+            self.state.execute("DROP TABLE old_trace_refs")
+        elif key != ["trace", "ref", "hour"]:
+            raise RuntimeError("unexpected trace history schema")
         prior = {}
         for trace, ref, accepted, hour in self.state.execute("SELECT * FROM trace_refs"):
             if trace in cohorts.trace_refs:
-                prior[trace, ref] = (accepted, hour)
+                prior[trace, ref, hour] = accepted
                 cohorts.associate(trace, ref, accepted, hour)
 
         def additions():
             for trace, refs in cohorts.trace_refs.items():
-                for ref, link in refs.items():
-                    if prior.get((trace, ref)) != link:
-                        yield trace, ref, *link
+                for ref, hours in refs.items():
+                    for hour, accepted in hours.items():
+                        if prior.get((trace, ref, hour)) != accepted:
+                            yield trace, ref, accepted, hour
 
         self.state.executemany("INSERT OR REPLACE INTO trace_refs VALUES(?,?,?,?)", additions())
 
