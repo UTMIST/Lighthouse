@@ -443,6 +443,16 @@ class RollupTest(unittest.TestCase):
         self.assertEqual(row["coverage_reason"], "verified")
         self.assertEqual(self.latest(self.hour - HOUR)["coverage_reason"], "reported_gap")
 
+    def test_daily_catchup_cannot_hide_a_future_archive_position(self):
+        self.tick(self.day)
+        with state_db(self.temp.name, "production") as db:
+            db.execute("INSERT INTO progress VALUES('next_archive',?)", (self.day + DAY,))
+        with self.assertRaisesRegex(ValueError, "invalid archive cursor"):
+            self.tick(self.deadline)
+        self.assertFalse(self.store.tables)
+        with state_db(self.temp.name, "production") as db:
+            self.assertEqual(dict(db.execute("SELECT * FROM progress"))["next_day"], self.day)
+
     def test_invalid_progress_cannot_publish_outside_enrollment(self):
         with self.assertRaisesRegex(ValueError, "Unix epoch"):
             self.tick(self.day, since=-1)

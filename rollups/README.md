@@ -184,10 +184,12 @@ An operator can certify an hour in `lighthouse_hourly.coverage_hours` after audi
 ## Monthly archive
 
 The first automatic export starts at enrollment. Each successful copy moves
-`next_archive` to the start of the next UTC month. Both the exporter and
-the backup receiver reject a saved position before or at enrollment, between
-month boundaries or ahead of the completed daily results. If this check
-fails, verify the last off-site copy and restore a consistent cursor.
+`next_archive` to the start of the next UTC month. The production worker,
+exporter and backup receiver reject a saved position before or at enrollment,
+between month boundaries or ahead of the completed daily results. The worker
+checks before daily catch-up so a bad position cannot skip an unexported
+month. If this check fails, verify the last off-site copy and restore a
+consistent cursor.
 
 A closed month exports once the permanent database contains every enrolled UTC day, including partial days. The first month starts on the first enrolled day, recorded in its manifest. A month directory contains `daily.csv`, one definition text file per metric version, and a SHA-256 manifest with the month and expected row count. Re-exporting compares against the existing archive. Verification checks the calendar, distinct day keys, coverage flags, counts, definitions and checksums and reproduces the summed numerator, denominator and coverage.
 

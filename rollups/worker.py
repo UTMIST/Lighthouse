@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+from .archive import archive_cursor
 from .metric import (CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIMELINE, TRACE_WINDOW, VERSION,
                      Cohorts, iso, summarize, timestamp)
 from .store import Point, string
@@ -119,6 +120,9 @@ class Worker:
         self.checkpoint = dict(self.state.execute("SELECT key, ns FROM progress"))
         if self.checkpoint:
             enrollment(self.checkpoint)
+            if self.daily:
+                # Catch-up must not make a future archive position look valid.
+                archive_cursor(self.checkpoint)
 
     def save(self, **kwargs):
         for name, value in kwargs.items():
