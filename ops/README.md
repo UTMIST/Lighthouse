@@ -91,6 +91,11 @@ Check each command before continuing. The upgrader requires exclusive access, ch
 
 ## Daily backup
 
+Arrange a quiet window with the staging operator. A cold backup stops
+intake and can exceed the Misty Collector's retry budget. Pause synthetic
+traffic, drain delivery queues and check a new receipt after restart.
+The ledger can only retry records that reached intake before it stopped.
+
 Use a separate staging SSH target and forced command pointing at the staging checkout, a distinct service and timer with its own schedule, and a dedicated receiver directory and budget. The pilot example below requires those substitutions. Recovery filenames use only the UTC day. Sharing the receiver would overwrite or rotate another installation’s backups.
 
 `ops/backup-source` requires `.lighthouse/host.env` in its own checkout and checks that the primary mount exists before stopping services. Verify all paths and the Compose project before scheduling. The snapshot lock serializes backup sources only. Keep maintenance, manual ticks, producer add/rotate/revoke and other Compose operations out of the entire cold backup window, including restarts and catch-up runs.
