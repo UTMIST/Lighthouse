@@ -54,10 +54,17 @@ The cursor stores hashes instead of plaintext recording and trace IDs. Each
 tick retires ordinary receipt fingerprints as their source hours begin to expire.
 Start fingerprints remain through expiry of their UTC day. A visible retry
 or an outstanding intake reservation can keep ownership across midnight.
-Owners and trace links expire no later than 14 days after the source hour.
-Trace links preserve the first two distinct reference hashes per trace, their
-source hours and first acceptance times. An earlier conflict still prevents a
-trace-only join when its receipt ages out before a later recording closes.
+Owners expire no later than 14 days after the source hour.
+
+The cursor keeps one row per distinct pair of trace and reference hashes.
+Each pair preserves its first acceptance and most recent source hour. For a
+trace-only outcome, consider pairs first accepted by the start hour's inclusive
+correction deadline whose latest source hour is at or after that deadline
+minus 14 days. This includes the entire boundary hour. A join requires exactly
+one eligible reference. An older conflict still counts after its original start
+expires. Checking against each deadline keeps a delayed tick from dropping
+that conflict. Links expire once the oldest source hour still visible to the
+worker can no longer use them, up to 15 days after the latest source hour.
 
 The worker checks ownership at the end of the scan. A frozen hour retains its
 previous counts. A start delivered after that freeze cannot move work out of
@@ -66,17 +73,22 @@ that reached Core can claim an expired reference. If more distinct references
 claim an expired hour than its stored total supports, publication stops with
 `ambiguous recording ownership`. Restore the matching cursor and hourly data.
 Budget cursor and backup space for the busiest week of receipt fingerprints,
-up to two weeks of starts and trace associations, and one revision per hourly
-result in the recovery scan. The scan normally spans two weeks. Catch-up is
-bounded by the 30-day hourly retention. SQLite can retain peak file size.
+up to two weeks of starts, up to 15 days of distinct trace associations and
+one revision per hourly result in the recovery scan. The scan normally spans
+two weeks. Catch-up is bounded by the 30-day hourly retention. SQLite can
+retain peak file size.
 
 Existing cursors gain any missing history tables on their first successful scan. During
 upgrade the worker can check prior start counts, reported gaps and finalized
 hours, but it cannot prove individual receipts already lost before that scan.
-Upgrade with a known-good timeline and back up the cursor with Core. Run the
-first upgraded tick before the earliest start in any still-open UTC day
-expires. A legacy cursor lacks the identities needed to deduplicate later
-starts against already missing references. If that window has passed, check
+The trace table reuses the existing schema. A cursor that kept only two
+references per trace can recover other associations only while their receipts
+are still visible. Check reused traces against an intact recovery point if
+older links have already expired. Upgrade with a known-good timeline and back
+up the cursor with Core. Run the first upgraded tick before the earliest
+start in any still-open UTC day expires. A legacy cursor lacks the identities
+needed to deduplicate later starts against already missing references.
+If that window has passed, check
 the affected day against an intact recovery point before resuming. The tick
 reports `evidence_count`, `trace_count` and `head_count` for receipt fingerprints,
 trace links and hourly checkpoints. Investigate a failed tick, stale checkpoint

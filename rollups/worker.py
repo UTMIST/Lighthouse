@@ -7,7 +7,8 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from .metric import CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIMELINE, VERSION, Cohorts, iso, summarize, timestamp
+from .metric import (CORRECTION, DAY, HOUR, MAX_SOURCE_CLOCK_LEAD, OPERATION, TIMELINE, TRACE_WINDOW, VERSION,
+                     Cohorts, iso, summarize, timestamp)
 from .store import Point, string
 
 COUNT_KEYS = ("observed", "affected", "unknown_outcome")
@@ -122,7 +123,7 @@ class Worker:
             revision=excluded.revision,digest=excluded.digest WHERE revision!=excluded.revision""",
             ((hour, int(revision), bytes.fromhex(digest)) for hour, revision, digest in rows))
 
-    def check_history(self, groups, read_start, cohorts, cutoff):
+    def check_history(self, groups, read_start, cohorts, scan):
         # A progress-only or evidence-only cursor acquires both tables on the
         # first scan. Never silently rebuild a missing checkpoint thereafter.
         if (("head_count" in self.checkpoint) != ("trace_count" in self.checkpoint) or
@@ -149,9 +150,10 @@ class Worker:
         self.state.execute("DELETE FROM hourly_heads WHERE hour<?", (read_start,))
         self.remember_heads((h, row["revision"], row["digest"]) for h, row in heads.items())
 
-        # Preserve prior trace conflicts even if an earlier association ages
-        # out before a later cohort closes. Never retain more than two links.
-        self.state.execute("DELETE FROM trace_refs WHERE hour<=?", (cutoff - TIMELINE,))
+        # A delayed tick must see the same conflicts as an on-time tick.
+        # Keep all links the oldest observable cohort could still use.
+        oldest_deadline = scan + HOUR + CORRECTION
+        self.state.execute("DELETE FROM trace_refs WHERE hour<?", (oldest_deadline - TRACE_WINDOW,))
         prior = {}
         for trace, ref, accepted, hour in self.state.execute("SELECT * FROM trace_refs"):
             if trace in cohorts.trace_refs:
@@ -161,11 +163,10 @@ class Worker:
         def additions():
             for trace, refs in cohorts.trace_refs.items():
                 for ref, link in refs.items():
-                    if prior.pop((trace, ref), None) != link:
+                    if prior.get((trace, ref)) != link:
                         yield trace, ref, *link
 
         self.state.executemany("INSERT OR REPLACE INTO trace_refs VALUES(?,?,?,?)", additions())
-        self.state.executemany("DELETE FROM trace_refs WHERE trace=? AND ref=?", prior)
 
     def check_evidence(self, records, cutoff, frozen, pending_cutoff):
         # A legacy cursor contains progress only. Once enrolled, never replace
@@ -345,7 +346,7 @@ class Worker:
         cutoff = scanned_at - TIMELINE
         frozen = {h: total_row(group)["observed"] for h, group in groups.items() if h <= cutoff}
         with self.state:
-            self.check_history(groups, read_start, cohorts, cutoff)
+            self.check_history(groups, read_start, cohorts, scan)
             owners = self.check_evidence(cohorts.evidence, cutoff, frozen, pending_cutoff)
         cohorts.resolve(owners, frozen)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}

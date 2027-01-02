@@ -10,6 +10,7 @@ HOUR = 3600 * SECOND
 DAY = 24 * HOUR
 CORRECTION = 6 * DAY
 TIMELINE = 7 * DAY
+TRACE_WINDOW = 2 * TIMELINE
 MAX_SOURCE_CLOCK_LEAD = 60 * SECOND  # Matches intake's source timestamp tolerance.
 VERSION = "misty.voice_loss.v1"
 OPERATION = "recording"
@@ -57,7 +58,7 @@ class Cohorts:
         self.outcomes = defaultdict(list)
         self.gaps = set()
         self.trace_refs = defaultdict(dict)
-        self.trace_only = []
+        self.trace_only = defaultdict(list)
         for row in rows:
             accepted = int(row["accepted_ns"])
             source = timestamp(row["time"])
@@ -106,15 +107,14 @@ class Cohorts:
                     self.outcomes[ref].append(outcome)
                 elif trace:
                     self.trace_refs.setdefault(trace_hash, {})
-                    self.trace_only.append((trace_hash, outcome))
+                    self.trace_only[trace_hash].append(outcome)
 
     def associate(self, trace, ref, accepted, hour):
-        # Two distinct associations establish ambiguity for every later
-        # deadline. Merge the current scan and the cursor in acceptance order.
+        # First acceptance determines eligibility. A later receipt can keep
+        # that same association in scope for another recording's deadline.
         refs = self.trace_refs[trace]
-        refs[ref] = min((accepted, hour), refs.get(ref, (accepted, hour)))
-        if len(refs) > 2:
-            del refs[max(refs, key=refs.get)]
+        first, latest = refs.get(ref, (accepted, hour))
+        refs[ref] = (min(accepted, first), max(hour, latest))
 
     def resolve(self, owners, frozen):
         # Resolve starts only after the query ends. An hour can begin to
@@ -128,16 +128,22 @@ class Cohorts:
                     continue
                 if ref_hash not in starts or key < starts[ref_hash][1]:
                     starts[ref_hash] = (ref, key)
-        for trace, outcome in self.trace_only:
+        for trace, outcomes in self.trace_only.items():
             refs = self.trace_refs[trace]
+            candidates = defaultdict(dict)
             for ref_hash in refs:
-                if ref_hash not in starts:
-                    continue
-                ref, key = starts[ref_hash]
-                deadline = key[0] // HOUR * HOUR + HOUR + CORRECTION
-                visible = [k for k, (arrival, _) in refs.items() if arrival <= deadline]
-                if visible == [ref_hash]:
-                    self.outcomes[ref].append(outcome)
+                if ref_hash in starts:
+                    ref, key = starts[ref_hash]
+                    deadline = key[0] // HOUR * HOUR + HOUR + CORRECTION
+                    candidates[deadline][ref_hash] = ref
+            # Count up to two matches per start hour. An older reference
+            # without a retained start can still make this join ambiguous.
+            for deadline, targets in candidates.items():
+                visible = (k for k, (arrival, hour) in refs.items()
+                           if arrival <= deadline and hour >= deadline - TRACE_WINDOW)
+                first = next(visible, None)
+                if first in targets and next(visible, None) is None:
+                    self.outcomes[targets[first]].extend(outcomes)
         self.hours = defaultdict(list)
         for ref, (start, _, deployment, _) in starts.values():
             hour = start // HOUR * HOUR

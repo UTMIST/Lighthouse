@@ -223,7 +223,56 @@ class RollupTest(unittest.TestCase):
             self.tick(self.deadline + HOUR, stream)
             final = self.latest(later, stream)
             self.assertEqual((final["affected"], final["unknown_outcome"], final["final"]), (0, 1, True))
-            self.assertEqual(self.tick(later + 2 * TIMELINE + HOUR, stream)["trace_count"], 0)
+            self.assertEqual(self.tick(later + 2 * TIMELINE + DAY, stream)["trace_count"], 0)
+
+    def test_trace_window_includes_boundary_hour_even_after_delayed_restart(self):
+        later = self.hour + TIMELINE
+        deadline = self.day + 2 * TIMELINE
+        for stream, traffic, delay in (("staging", "synthetic", 0), ("production", "live", 22 * HOUR)):
+            tags = dict(environment=stream, traffic=traffic, trace="a" * 32)
+            self.store.events = [event("old", "capture.started", self.day + 1, **tags),
+                                 event("new", "capture.started", later + 1, **tags),
+                                 event(None, "capture.voice_lost", later + 2, **tags)]
+            self.tick(self.day + DAY, stream)
+            self.tick(deadline - HOUR, stream)
+            self.tick(deadline + delay, stream)
+            final = self.latest(later, stream)
+            self.assertEqual((final["affected"], final["unknown_outcome"], final["final"]), (0, 1, True))
+        daily, = self.store.read_days(later // DAY * DAY, later + HOUR)
+        self.assertEqual((daily["affected"], daily["unknown_outcome"]), (0, 1))
+
+    def test_trace_retry_retains_first_acceptance_and_latest_source_hour(self):
+        later = self.day + TIMELINE + DAY
+        for trace in ("retry", "control"):
+            self.store.events.extend([
+                event("old-" + trace, "capture.started", self.day + 1, trace=trace),
+                event("new-" + trace, "capture.started", later + 1, trace=trace, deployment=trace),
+                event(None, "capture.voice_lost", later + 2, trace=trace, id="loss-" + trace),
+            ])
+        self.tick(self.day + HOUR)
+        self.store.events.append(event("old-retry", "capture.started", self.hour + 1, trace="retry"))
+        self.tick(self.day + DAY)
+        with state_db(self.temp.name, "production") as db:
+            rows = db.execute("SELECT accepted_ns,hour FROM trace_refs ORDER BY hour").fetchall()
+        self.assertEqual(rows, [(self.day + 1, self.day), (self.day + 1, self.hour)])
+        # The control falls outside the newer start's deadline window by one hour.
+        # Only the repeated association should still prevent the join.
+        self.tick(later + HOUR + CORRECTION)
+        rows = self.store.bounded("workload_hours", later, later + HOUR)
+        self.assertEqual({r["deployment"]: r["affected"] for r in rows if r["kind"] == "deployment"},
+                         {"retry": 0, "control": 1})
+
+    def test_third_trace_reference_still_conflicts_after_earlier_links_expire(self):
+        later = self.day + 9 * DAY
+        self.store.events = [event(str(day), "capture.started", self.day + day * DAY + 1, trace="shared")
+                             for day in (0, 1, 2, 9)]
+        self.store.events.append(event(None, "capture.voice_lost", later + 2, trace="shared"))
+        self.assertEqual(self.tick(self.day + 3 * DAY)["trace_count"], 3)
+        self.tick(later + HOUR)
+        self.tick(later + HOUR + CORRECTION)
+        final = self.latest(later)
+        self.assertEqual((final["affected"], final["unknown_outcome"], final["final"]), (0, 1, True))
+        self.assertEqual(self.tick(later + 2 * TIMELINE + DAY)["trace_count"], 0)
 
     def test_first_scan_during_partial_expiry_keeps_the_visible_start_owner(self):
         ref = "2026-02-28-" + "3" * 16
@@ -430,7 +479,7 @@ class RollupTest(unittest.TestCase):
             db.execute("DROP TABLE hourly_heads")
             db.execute("DELETE FROM progress WHERE key IN ('head_count','trace_count')")
         info = self.tick(self.deadline - 1)
-        self.assertEqual(info["trace_count"], 2)
+        self.assertEqual(info["trace_count"], 10)
         self.assertGreater(info["head_count"], 0)
         with state_db(self.temp.name, "production") as db:
             db.execute("DELETE FROM trace_refs")
