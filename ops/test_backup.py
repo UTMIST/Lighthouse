@@ -123,7 +123,7 @@ class RotationTest(unittest.TestCase):
             try:
                 ledger.reserve([(ledger.clock(), dict(producer="misty", environment="pilot", traffic="synthetic",
                                                      event_id="retry", event_name="start", elapsed_ms=14,
-                                                     component="test", operation="check"))])
+                                                     component="test", operation="check", dropped_before=2))])
                 raw, timeline = ledger.db.execute("SELECT raw,timeline FROM observations").fetchone()
                 # Either tier can be acknowledged first. The compact tier omits
                 # elapsed_ms, so its identity survives without the full digest.
@@ -134,11 +134,20 @@ class RotationTest(unittest.TestCase):
                 for pair in ((raw, timeline), (None, timeline), (raw, None)):
                     set_pending(*pair)
                     receive(dest, 8 * CHUNK, candidate(src), "2026-01-01", "staging")
+                compact_fields = json.loads(timeline)
+                missing_traffic = json.dumps({k: v for k, v in compact_fields.items() if k != "traffic"})
+                missing_gap = json.dumps({k: v for k, v in compact_fields.items() if k != "dropped_before"})
                 for full, compact in ((json.dumps(dict(json.loads(raw), operation="other")), None),
                                       (None, json.dumps(dict(json.loads(timeline), event_id="other"))),
-                                      (raw, json.dumps(dict(json.loads(timeline), operation="other")))):
+                                      (raw, json.dumps(dict(compact_fields, operation="other"))),
+                                      (raw, raw), (None, raw), (raw, missing_gap),
+                                      (raw, missing_traffic), (None, missing_traffic),
+                                      (None, json.dumps(dict(compact_fields, dropped_before="2"))),
+                                      (None, json.dumps(dict(compact_fields, dropped_before=-1))),
+                                      (None, json.dumps(dict(compact_fields, deployment="invalid symbol"))),
+                                      (None, json.dumps(dict(compact_fields, unexpected="other")))):
                     set_pending(full, compact)
-                    with self.assertRaisesRegex(ValueError, "ledger outbox"):
+                    with self.subTest(full=full is not None, compact=compact), self.assertRaisesRegex(ValueError, "ledger outbox"):
                         receive(dest, 8 * CHUNK, candidate(src), "2026-01-02", "staging")
             finally:
                 ledger.db.close()
