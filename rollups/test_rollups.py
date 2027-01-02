@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from rollups import archive
 from rollups.__main__ import main
-from rollups.metric import CORRECTION, DAY, HOUR, TIMELINE, Cohorts, iso, timestamp
+from rollups.metric import CORRECTION, DAY, HOUR, SECOND, TIMELINE, Cohorts, iso, timestamp
 from rollups.store import Influx, Point
 from rollups.worker import Worker, latest_revisions, state_db, total_row
 
@@ -346,6 +346,30 @@ class RollupTest(unittest.TestCase):
             self.assertEqual(list(db.iterdump()), before)
         self.assertFalse(self.store.read_days(self.day, self.day + DAY))
 
+    def test_expiry_during_drain_prevents_verified_partial_hour(self):
+        for stream, traffic, prior in (("production", "live", False), ("staging", "synthetic", True)):
+            tags = dict(producer="misty", environment=stream, traffic=traffic)
+            proof = dict(producer_continuous=True, pipeline_continuous=True, no_drops=True)
+            self.store.write("hourly", [Point("coverage_hours", tags, proof, self.day)])
+            self.store.events = [event("early", "capture.started", self.day, **tags),
+                                 event("tail", "capture.started", self.day + HOUR // 2, **tags)]
+            if prior:
+                self.tick(self.day + DAY, stream)
+            elapsed = 0
+
+            def slow_drain(now):
+                nonlocal elapsed
+                elapsed += 2 * SECOND
+                self.store.events.pop(0)  # Core expires the first start during the drain.
+                return now
+
+            with patch.object(self.store, "drained_through", side_effect=slow_drain), \
+                    patch("rollups.worker.time.monotonic_ns", side_effect=lambda: elapsed):
+                self.tick(self.day + TIMELINE - SECOND, stream)
+            final = self.latest(self.day, stream)
+            self.assertEqual((final["observed"], final["coverage_reason"], final["final"]),
+                             (2 if prior else 1, "inputs_expired", True))
+
     def test_scan_crossing_retention_boundary_preserves_previous_owner(self):
         self.store.events = [event("r", "capture.started", self.day + 1),
                              event("r", "capture.started", self.day + 2 * HOUR)]
@@ -662,6 +686,66 @@ class RollupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             archive.create(self.store, out, "2026-02", self.day, self.deadline)
 
+    def test_pending_earlier_start_can_reassign_a_late_outcome_without_counting_it_twice(self):
+        first, retry = self.day, self.day + HOUR
+        deadline = first + HOUR + CORRECTION
+        self.store.pending = deadline
+        self.store.events = [event("r", "capture.started", retry),
+                             event(None, "capture.voice_lost", retry + 1, deadline + HOUR + 1, trace="r")]
+        self.tick(deadline + 2 * HOUR)
+        self.assertFalse(self.latest(retry)["final"])
+        self.store.events.append(event("r", "capture.started", first, deadline))
+        self.store.pending = None
+        self.tick(deadline + 3 * HOUR)
+        self.tick(self.day + TIMELINE + DAY)
+        rows = self.store.bounded("late_arrivals", self.day, self.day + DAY)
+        self.assertEqual([(timestamp(r["time"]), r["late_count"]) for r in rows], [(first, 1)])
+        daily, = self.store.read_days(self.day, self.day + DAY)
+        self.assertEqual((daily["observed"], daily["affected"], daily["unknown_outcome"]), (1, 0, 1))
+
+    def test_late_reassignment_recovers_interrupted_correction_across_expiry_per_stream(self):
+        first, retry = self.day, self.day + HOUR
+        deadline = first + HOUR + CORRECTION
+        write = self.store.write
+        for stream, traffic, committed in (("production", "live", False), ("staging", "synthetic", True)):
+            tags = dict(environment=stream, traffic=traffic)
+            self.store.pending = deadline
+            self.store.events = [event("other", "capture.started", first, deadline + 1, **tags),
+                                 event("r", "capture.started", retry, **tags),
+                                 event(None, "capture.voice_lost", retry + 1, deadline + HOUR + 1,
+                                       trace="r", **tags)]
+            self.tick(deadline + 2 * HOUR, stream)
+            self.store.events.append(event("r", "capture.started", first, deadline, **tags))
+            self.store.pending = None
+
+            def interrupted(tier, points):
+                if committed:
+                    write(tier, points)
+                raise OSError("interrupted correction")
+
+            with patch.object(self.store, "write", side_effect=interrupted), self.assertRaises(OSError):
+                self.tick(deadline + 3 * HOUR, stream)
+            self.tick(first + TIMELINE + HOUR // 2, stream)
+            self.tick(first + TIMELINE + DAY, stream)
+            self.assertEqual(self.latest(first, stream)["observed"], int(committed))
+            self.assertEqual(self.latest(retry, stream)["observed"], int(not committed))
+            rows = self.store.bounded("late_arrivals", first, first + DAY)
+            counts = {timestamp(r["time"]): r["late_count"] for r in rows if r["environment"] == stream}
+            self.assertEqual(counts, {first: 2} if committed else {first: 1, retry: 1})
+
+    def test_pending_late_start_and_outcome_survive_until_expiry_closes_the_hour(self):
+        self.store.pending = self.deadline
+        self.store.events = [event("r", "capture.started", self.hour),
+                             event("other", "capture.started", self.hour + 1, self.deadline + 1),
+                             event(None, "capture.voice_lost", self.hour + 2, self.deadline + 2, trace="r")]
+        self.assertEqual(self.tick(self.deadline + HOUR)["late_count"], 2)
+        self.assertFalse(self.latest(self.hour)["final"])
+        self.assertFalse(self.store.bounded("late_arrivals", self.hour, self.hour + HOUR))
+        self.assertEqual(self.tick(self.hour + TIMELINE + HOUR)["late_count"], 0)
+        row, = self.store.bounded("late_arrivals", self.hour, self.hour + HOUR)
+        self.assertEqual(row["late_count"], 2)
+        self.assertEqual(self.latest(self.hour)["coverage_reason"], "inputs_expired")
+
     def test_late_ids_survive_partial_expiry_restarts_and_duplicate_delivery(self):
         expiry = self.hour + TIMELINE
         tail = self.hour + 3 * HOUR // 4
@@ -694,7 +778,8 @@ class RollupTest(unittest.TestCase):
                                        environment=stream, traffic=traffic)]
 
             def disconnect(tier, points):
-                self.assertEqual(points[0].table, "late_arrivals")
+                if points[0].table != "late_arrivals":
+                    return write(tier, points)
                 if committed:
                     write(tier, points)
                 raise OSError("disconnected")

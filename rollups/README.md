@@ -66,7 +66,10 @@ expires. Checking against each deadline keeps a delayed tick from dropping
 that conflict. Links expire once the oldest source hour still visible to the
 worker can no longer use them, up to 15 days after the latest source hour.
 
-The worker checks ownership at the end of the scan. A frozen hour retains its
+The worker checks ownership at the end of the scan. Elapsed time includes the
+intake drain and all other reads before the timeline query completes. An hour
+that starts expiring during that interval cannot gain verified coverage.
+A frozen hour retains its
 previous counts. A start delivered after that freeze cannot move work out of
 another hour into the frozen result. When a write fails, only an hourly result
 that reached Core can claim an expired reference. If more distinct references
@@ -152,15 +155,23 @@ The inclusive acceptance cutoff is six days after the end of the UTC start hour.
 
 `lighthouse_hourly.late_arrivals` counts distinct late starts and linked outcomes
 per start hour while the worker can identify the recording. They leave finalized
-counts intact. The cursor checkpoints event ID hashes before publishing the
-cumulative count. They survive restarts and partial timeline expiry. Once the
-entire start hour expires, the next tick retires the hashes after confirming the
-count in Core. Failed writes can retry until the 30-day hourly cutoff.
+counts intact. The cursor checkpoints event ID hashes each scan. While intake
+has outstanding deliveries through the deadline, the worker can still correct
+a provisional assignment or discard a now ambiguous trace link. It publishes
+the cumulative count only after the cohort closes.
+
+At expiry the worker preserves IDs already seen. If a correction was interrupted,
+surviving evidence can still move a pending ID to its confirmed start hour. When
+the supporting receipts have all expired, the diagnostic retains its last known
+hour, which can differ from the frozen aggregate. Once the entire start hour
+expires, the next tick retires the hashes after confirming the count in Core.
+Failed writes can retry until the 30-day hourly cutoff.
 
 Upgrade before the first receipt in the affected hour expires when exact late
 counts matter. Older cursors stored no late IDs. If receipts have already
 expired at upgrade, the worker keeps the larger of the published count and the
-distinct IDs it can still establish. This is a lower bound for that hour.
+distinct IDs it can still establish. It cannot correct attribution or recover
+individual IDs from an older published total alone.
 
 An operator can certify an hour in `lighthouse_hourly.coverage_hours` after auditing continuous independent producer and pipeline telemetry and drop counts. Use UTC hour start as `time`, tags `producer`, `environment`, `traffic`, and Boolean fields `producer_continuous`, `pipeline_continuous`, `no_drops`. The worker requires all three and overrides positive attestations when it observes reported drops, export failures or a start without a recording reference. Sparse heartbeat signals and empty hours produce unknown coverage by default. The pilot has no automatic source of positive attestations.
 

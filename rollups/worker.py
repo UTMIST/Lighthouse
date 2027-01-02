@@ -232,14 +232,20 @@ class Worker:
                                                      (hour not in frozen or legacy and frozen[hour]))))
         return owners
 
-    def checkpoint_scan(self, results, earliest_hour):
-        # The visible slice can lose one late receipt while gaining another.
-        # Keep the union for each cohort up to the hourly retention limit,
-        # even if Core repeatedly fails to acknowledge a diagnostic write.
+    def checkpoint_scan(self, results, earliest_hour, next_hour, cutoff):
+        # An outstanding reservation can move a recording and its late
+        # outcomes to an earlier hour. Recompute provisional associations
+        # while the full hour is visible. At expiry retain unseen IDs but
+        # let a surviving retry correct an uncommitted reassignment.
         self.state.execute("DELETE FROM late_ids WHERE hour<?", (earliest_hour,))
+        assignments = {hashlib.sha256(event.encode()).digest(): hour
+                       for hour, (_, _, late) in results.items() for event in late}
+        pending = self.state.execute("SELECT hour,event FROM late_ids WHERE hour>=?", (next_hour,))
+        stale = [(hour, event) for hour, event in pending
+                 if assignments.get(event, hour if hour <= cutoff else None) != hour]
+        self.state.executemany("DELETE FROM late_ids WHERE hour=? AND event=?", stale)
         self.state.executemany("INSERT OR IGNORE INTO late_ids VALUES(?,?)",
-                               ((hour, hashlib.sha256(event.encode()).digest())
-                                for hour, (_, _, late) in results.items() for event in late))
+                               ((hour, event) for event, hour in assignments.items()))
         counts = dict(self.state.execute("SELECT hour,count(*) FROM late_ids GROUP BY hour"))
         # Commit before publishing. A lost Core acknowledgement must still
         # leave the inputs of an ambiguously committed revision protected.
@@ -263,7 +269,7 @@ class Worker:
             self.store.write("hourly", points)
         if min(counts) < scan:
             self.state.execute("DELETE FROM late_ids WHERE hour<?", (scan,))
-            self.save(late_count=sum(count for hour, count in counts.items() if hour >= scan))
+            self.save(late_count=self.state.execute("SELECT count(*) FROM late_ids").fetchone()[0])
 
     def publish(self, hour, group, total, deployments, coverage, reason, final):
         fields = dict(total, coverage_complete=coverage, coverage_reason=reason, final=final, metric_version=VERSION)
@@ -330,6 +336,9 @@ class Worker:
         return row
 
     def tick(self, now, since=None):
+        # Retention advances during enrollment, daily reads and the intake
+        # drain as well as during the timeline query.
+        started = time.monotonic_ns()
         current = now // HOUR * HOUR
         if "first_hour" not in self.checkpoint:
             first = (since if since is not None else current) // HOUR * HOUR
@@ -355,7 +364,6 @@ class Worker:
         pending_cutoff = now
         if next_hour + HOUR + CORRECTION <= now:
             pending_cutoff = self.store.drained_through(now)
-        started = time.monotonic_ns()
         rows = self.store.timeline(max(scan, now - TIMELINE + 1), now + MAX_SOURCE_CLOCK_LEAD + 1, self.scope)
         cohorts = Cohorts(rows, now)
         scanned_at = now + (time.monotonic_ns() - started)
@@ -387,8 +395,7 @@ class Worker:
             owners = self.check_evidence(cohorts.evidence, cutoff, frozen, pending_cutoff)
             cohorts.resolve(owners, frozen)
             results = {hour: cohorts.hour(hour) for hour in hours}
-            late_counts = self.checkpoint_scan(results, earliest_hour)
-        self.publish_late(late_counts, scan)
+            late_counts = self.checkpoint_scan(results, earliest_hour, next_hour, cutoff)
         cover = {timestamp(r["time"]): r for r in self.store.read_hours(scan, current, self.scope, "coverage_hours")}
         for hour, (total, deployments, _) in results.items():
             group = groups.get(hour, [])
@@ -415,6 +422,9 @@ class Worker:
             if hour == next_hour and total_row(groups[hour])["final"]:
                 next_hour += HOUR
         self.flush()
+        # Only confirmed final cohorts have stable assignments. Keep other
+        # late IDs in the cursor while the pre-scan drain blocks closure.
+        self.publish_late({h: n for h, n in late_counts.items() if h < next_hour}, scan)
         self.save(next_hour=next_hour)
         if self.daily:
             day = self.checkpoint["next_day"]
